@@ -1,11 +1,12 @@
 project('thorvg',
         'cpp',
         default_options : ['buildtype=debugoptimized', 'b_sanitize=none', 'werror=false', 'optimization=3', 'cpp_std=c++14'],
-        version : '1.2.0',
+        version : '1.2.0.1',
         license : 'MIT')
 
 v_array = meson.project_version().split('.')
 vmaj = v_array[0]
+vlib = v_array[0] + '.' + v_array[1] + '.' + v_array[2]
 
 config_h = configuration_data()
 

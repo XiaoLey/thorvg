@@ -60,7 +60,7 @@ subdir('bindings')
 thorvg_lib = library(
     'thorvg-' + vmaj,
     include_directories    : headers,
-    version                : meson.project_version(),
+    version                : vlib,
     soversion              : host_machine.system() != 'windows' ? vmaj : '',
     dependencies           : thorvg_lib_dep,
     install                : true,
@@ -81,7 +81,7 @@ pkg_mod = import('pkgconfig')
 
 pkg_mod.generate(
     libraries    : thorvg_lib,
-    version      : meson.project_version(),
+    version      : vlib,
     name         : 'libthorvg',
     filebase     : 'thorvg-' + vmaj,
     subdirs      : 'thorvg-' + vmaj,
