@@ -54,6 +54,10 @@ struct LottieExpressions
         if (auto prop = static_cast<Property*>(jerry_object_get_native_ptr(bm_rt, nullptr))) {
             out = (*prop)(frameNo);
         } else {
+            if (!jerry_value_is_number(bm_rt) && !jerry_value_is_object(bm_rt)) {
+                jerry_value_free(bm_rt);
+                return false;
+            }
             out = (NumType) toFloat(bm_rt);
         }
         jerry_value_free(bm_rt);
@@ -68,6 +72,10 @@ struct LottieExpressions
         if (auto prop = static_cast<Property*>(jerry_object_get_native_ptr(bm_rt, nullptr))) {
             out = (*prop)(frameNo);
         } else {
+            if (!jerry_value_is_number(bm_rt) && !jerry_value_is_object(bm_rt)) {
+                jerry_value_free(bm_rt);
+                return false;
+            }
             out = (uint8_t)(toFloat(bm_rt) * 2.55f);
         }
         jerry_value_free(bm_rt);
@@ -83,6 +91,10 @@ struct LottieExpressions
         if (auto prop = static_cast<Property*>(jerry_object_get_native_ptr(bm_rt, nullptr))) {
             out = (*prop)(frameNo);
         } else {
+            if (!jerry_value_is_object(bm_rt)) {
+                jerry_value_free(bm_rt);
+                return false;
+            }
             out = toPoint2d(bm_rt);
         }
         jerry_value_free(bm_rt);
@@ -105,6 +117,10 @@ struct LottieExpressions
         if (auto color = static_cast<Property*>(jerry_object_get_native_ptr(bm_rt, nullptr))) {
             out = (*color)(frameNo);
         } else {
+            if (!jerry_value_is_object(bm_rt)) {
+                jerry_value_free(bm_rt);
+                return false;
+            }
             out = toColor(bm_rt);
         }
         jerry_value_free(bm_rt);

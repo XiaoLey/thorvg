@@ -183,6 +183,10 @@ static bool _number(jerry_value_t obj, Point& out)
         out.x = jerry_value_as_number(obj);
         return true;
     }
+    if (!jerry_value_is_object(obj)) {
+        out = {0.0f, 0.0f};
+        return true;
+    }
 
     // 1d or 2d object
     auto v1 = jerry_object_get_index(obj, 0);
@@ -202,6 +206,7 @@ static bool _number(jerry_value_t obj, Point& out)
 static float _number(jerry_value_t obj)
 {
     if (jerry_value_is_number(obj)) return jerry_value_as_number(obj);
+    if (!jerry_value_is_object(obj)) return 0.0f;
 
     auto val = jerry_object_get_index(obj, 0);
     auto ret = jerry_value_as_number(val);
@@ -212,6 +217,7 @@ static float _number(jerry_value_t obj)
 
 static Point _point2d(jerry_value_t obj)
 {
+    if (!jerry_value_is_object(obj)) return {0.0f, 0.0f};
     auto v1 = jerry_object_get_index(obj, 0);
     auto v2 = jerry_object_get_index(obj, 1);
     Point pt = {jerry_value_as_number(v1), jerry_value_as_number(v2)};
@@ -223,6 +229,7 @@ static Point _point2d(jerry_value_t obj)
 
 static RGB32 _color(jerry_value_t obj)
 {
+    if (!jerry_value_is_object(obj)) return {};
     RGB32 out;
     auto r = jerry_object_get_index(obj, 0);
     auto g = jerry_object_get_index(obj, 1);
