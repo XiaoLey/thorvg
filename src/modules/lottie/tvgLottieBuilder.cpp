@@ -854,6 +854,7 @@ void LottieBuilder::updateChildren(LottieGroup* parent, float frameNo, Inlist<Re
         ctx->reqFragment = parent->reqFragment;
         auto stop = false;
         for (auto child = ctx->begin; child >= parent->children.data; --child) {
+            if ((*child)->hidden) continue;
             //Here switch-case statements are more performant than virtual methods.
             switch ((*child)->type) {
                 case LottieObject::Group: {
@@ -1553,6 +1554,12 @@ void LottieBuilder::updateLayer(LottieComposition* comp, Scene* scene, LottieLay
 {
     auto active = (frameNo >= layer->inPoint && frameNo < layer->outPoint);
 
+    if (layer->hidden) {
+        layer->invalidate();
+        layer->scene = nullptr;
+        return;
+    }
+
     if (layer->type == LottieLayer::Audio) {
         if (audioResolver.func) updateAudio(comp, layer, frameNo, active);
         return;
@@ -1739,7 +1746,7 @@ static bool _buildComposition(LottieComposition* comp, LottieRootLayer* parent)
         _buildHierarchy(parent, child);
 
         //attach the necessary font data
-        if (child->type == LottieLayer::Text) _attachFont(comp, child);
+        if (!child->hidden && child->type == LottieLayer::Text) _attachFont(comp, child);
     }
 
     parent->building = false;
@@ -1792,6 +1799,7 @@ bool LottieBuilder::update(LottieComposition* comp, float frameNo)
 
     if (tween.active) comp->clamp(tween.to);
 
+    LottieExpressions::Frame frame(exps, comp, frameNo);
     curRev = ++revCnt;
 
     //update children layers

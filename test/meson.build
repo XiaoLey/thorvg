@@ -65,3 +65,12 @@ unit_tests = executable('tvgUnitTests',
     dependencies : test_dep)
 
 test('Unit Tests', unit_tests)
+
+lottie_expression_tests = executable('tvgLottieExpressionTests',
+    ['src/testMain.cpp', 'src/testLottieExpressions.cpp'],
+    include_directories : headers,
+    link_with : thorvg_lib,
+    cpp_args : test_compiler_flags,
+    dependencies : test_dep)
+
+test('Lottie Expression Tests', lottie_expression_tests)

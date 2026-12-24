@@ -31,6 +31,7 @@ struct LottieExpression;
 struct LottieComposition;
 struct LottieRootLayer;
 struct LottieModifier;
+struct LottieEvalRuntime;
 
 #ifdef THORVG_LOTTIE_EXPRESSIONS_SUPPORT
 
@@ -54,7 +55,7 @@ struct LottieExpressions
             if (double(n) < std::numeric_limits<NumType>::lowest() || double(n) > std::numeric_limits<NumType>::max()) return false;
         }
         out = static_cast<NumType>(n);
-        return eval.valid = true;
+        return eval.accept();
     }
 
     template<typename Property>
@@ -64,7 +65,7 @@ struct LottieExpressions
         float n;
         if (!eval.numbers(&n, 1, 1)) return false;
         out = static_cast<uint8_t>(std::min(100.0f, std::max(0.0f, n)) * 2.55f);
-        return eval.valid = true;
+        return eval.accept();
     }
 
     template<typename Property>
@@ -74,7 +75,7 @@ struct LottieExpressions
         float v[3];
         if (!eval.numbers(v, 2, 3)) return false;
         out = {v[0], v[1]};
-        return eval.valid = true;
+        return eval.accept();
     }
 
     template<typename Property>
@@ -84,7 +85,7 @@ struct LottieExpressions
         float v[3];
         if (!eval.numbers(v, 3, 3)) return false;
         out = {v[0], v[1], v[2]};
-        return eval.valid = true;
+        return eval.accept();
     }
 
     template<typename Property>
@@ -95,7 +96,7 @@ struct LottieExpressions
         if (!eval.numbers(v, 3, 4)) return false;
         auto channel = [](float n) { return remap255<int32_t>(std::min(1.0f, std::max(0.0f, n))); };
         out = {channel(v[0]), channel(v[1]), channel(v[2])};
-        return eval.valid = true;
+        return eval.accept();
     }
 
     template<typename Property>
@@ -112,7 +113,7 @@ struct LottieExpressions
         auto path = static_cast<Property*>(jerry_object_get_native_ptr(eval.value, &pathTag));
         if (!path) return false;
         (*path)(frameNo, out, transform, nullptr, modifier);
-        return eval.valid = true;
+        return eval.accept();
     }
 
     bool result(float frameNo, TextDocument& doc, LottieExpression* exp)
@@ -123,45 +124,39 @@ struct LottieExpressions
         doc.text = tvg::realloc<char>(doc.text, len + 1);
         auto written = jerry_string_to_buffer(eval.value, JERRY_ENCODING_UTF8, (jerry_char_t*)doc.text, len);
         doc.text[written] = '\0';
-        return eval.valid = true;
+        return eval.accept();
     }
 
     static const jerry_object_native_info_t pathTag;
 
-private:
+public:
     LottieExpressions();
     ~LottieExpressions() = default;
 
-    struct Context
-    {
-        jerry_value_t global;
-        jerry_value_t comp;
-        jerry_value_t thisComp;
-        jerry_value_t thisLayer;
-        jerry_value_t thisProperty;
-    };
-
     struct Evaluation
     {
-        Context context;
         LottieExpression* exp;
-        jerry_value_t value;
-        unsigned remaining = 4096;  // checks every 64 backward branches
-        bool exhausted = false;
+        LottieEvalRuntime* runtime = nullptr;
+        void* state = nullptr;  // current property call, owned by runtime
+        jerry_value_t value = 0;
         bool valid = false;
+        bool owner = false;
 
         Evaluation(LottieExpressions& engine, float frameNo, LottieExpression* exp);
         ~Evaluation();
         bool numbers(float* out, unsigned min, unsigned max);
-        static jerry_value_t halt(void* user);
+        bool accept();
+        jerry_value_t take();
     };
 
-    jerry_value_t evaluate(Context& context, float frameNo, LottieExpression* exp);
-    jerry_value_t buildGlobal(Context& context);
+    struct Frame
+    {
+        Frame(LottieExpressions* engine, LottieComposition* comp, float frameNo);
+        ~Frame();
 
-    void buildComp(Context& context, LottieComposition* comp, float frameNo, LottieExpression* exp);
-    void buildComp(jerry_value_t context, float frameNo, LottieRootLayer* comp, LottieExpression* exp);
-    void buildGlobal(Context& context, float frameNo, LottieExpression* exp);
+        LottieEvalRuntime* runtime = nullptr;
+        LottieExpressions* engine = nullptr;
+    };
 
 };
 
@@ -178,6 +173,12 @@ struct LottieExpressions
     template<typename Property> bool result(TVG_UNUSED float, TVG_UNUSED Fill*, TVG_UNUSED LottieExpression*) { return false; }
     template<typename Property> bool result(TVG_UNUSED float, TVG_UNUSED RenderPath&, TVG_UNUSED Matrix*, TVG_UNUSED LottieModifier*, TVG_UNUSED LottieExpression*) { return false; }
     bool result(TVG_UNUSED float, TVG_UNUSED TextDocument& doc, TVG_UNUSED LottieExpression*) { return false; }
+
+    struct Frame
+    {
+        Frame(TVG_UNUSED LottieExpressions*, TVG_UNUSED LottieComposition*, TVG_UNUSED float) {}
+        ~Frame() {}
+    };
 };
 
 #endif //THORVG_LOTTIE_EXPRESSIONS_SUPPORT

@@ -462,6 +462,7 @@ void LottieParser::registerSlot(LottieObject* obj, const char* sid, LottieProper
 template<typename T>
 void LottieParser::parseProperty(T& prop, LottieObject* obj)
 {
+    if (obj) prop.owner = obj;
     enterObject();
     while (auto key = nextObjectKey()) {
         if (KEY_AS("k")) parsePropertyInternal(prop);
@@ -474,7 +475,14 @@ void LottieParser::parseProperty(T& prop, LottieObject* obj)
 bool LottieParser::parseCommon(LottieObject* obj, const char* key)
 {
     if (KEY_AS("nm")) {
-        obj->id = djb2Encode(getString());
+        tvg::free(obj->name);
+        obj->name = getStringCopy();
+        obj->id = djb2Encode(obj->name);
+    } else if (KEY_AS("mn")) {
+        tvg::free(obj->matchName);
+        obj->matchName = getStringCopy();
+    } else if (KEY_AS("ix")) {
+        obj->propertyIndex = getInt();
     } else if (KEY_AS("hd")) {
         obj->hidden = getBool();
     } else return false;
@@ -542,6 +550,7 @@ LottieEllipse* LottieParser::parseEllipse()
 LottieTransform* LottieParser::parseTransform(bool ddd)
 {
     auto transform = new LottieTransform;
+    transform->position.owner = transform;
 
     context.parent = transform;
 
@@ -563,9 +572,9 @@ LottieTransform* LottieParser::parseTransform(bool ddd)
                     if (peekType() == kStringType) {
                         if (expressions) getExpression(getStringCopy(), comp, context.layer, context.parent, &transform->position);
                         else skip();
-                    } else parseProperty(transform->separateCoord()->x);
+                    } else parseProperty(transform->separateCoord()->x, transform);
                 }
-                else if (KEY_AS("y")) parseProperty(transform->separateCoord()->y);
+                else if (KEY_AS("y")) parseProperty(transform->separateCoord()->y, transform);
                 else if (parseCommon(transform, transform->position, key)) continue;
                 else skip();
             }
@@ -574,10 +583,10 @@ LottieTransform* LottieParser::parseTransform(bool ddd)
         else if (KEY_AS("s")) parseProperty(transform->scale, transform);
         else if (KEY_AS("r")) parseProperty(transform->rotation, transform);
         else if (KEY_AS("o")) parseProperty(transform->opacity, transform);
-        else if (transform->ddd && KEY_AS("rx")) parseProperty(transform->ddd->rx);
-        else if (transform->ddd && KEY_AS("ry")) parseProperty(transform->ddd->ry);
-        else if (transform->ddd && KEY_AS("rz")) parseProperty(transform->rotation);
-        else if (transform->ddd && KEY_AS("or")) parseProperty(transform->ddd->orient);
+        else if (transform->ddd && KEY_AS("rx")) parseProperty(transform->ddd->rx, transform);
+        else if (transform->ddd && KEY_AS("ry")) parseProperty(transform->ddd->ry, transform);
+        else if (transform->ddd && KEY_AS("rz")) parseProperty(transform->rotation, transform);
+        else if (transform->ddd && KEY_AS("or")) parseProperty(transform->ddd->orient, transform);
         else if (KEY_AS("sk")) parseProperty(transform->skewAngle, transform);
         else if (KEY_AS("sa")) parseProperty(transform->skewAxis, transform);
         else skip();
@@ -645,6 +654,7 @@ LottieSolidStroke* LottieParser::parseSolidStroke()
 
 void LottieParser::getPathSet(LottiePath* obj, LottiePathSet& path)
 {
+    if (obj) path.owner = obj;
     enterObject();
     while (auto key = nextObjectKey()) {
         if (KEY_AS("k"))
@@ -864,8 +874,8 @@ LottieZigZag* LottieParser::parseZigZag()
     while (auto key = nextObjectKey()) {
         if (parseCommon(zigzag, key)) continue;
         else if (KEY_AS("s")) parseProperty(zigzag->amplitude, zigzag);
-        else if (KEY_AS("r")) parseProperty(zigzag->frequency);
-        else if (KEY_AS("pt")) parseProperty(zigzag->point);
+        else if (KEY_AS("r")) parseProperty(zigzag->frequency, zigzag);
+        else if (KEY_AS("pt")) parseProperty(zigzag->point, zigzag);
         else skip();
     }
     return zigzag;
@@ -937,8 +947,7 @@ void LottieParser::parseObject(Array<LottieObject*>& parent)
 
     if (type) {
         if (auto child = parseObject(type)) {
-            if (child->hidden) delete(child);
-            else parent.push(child);
+            parent.push(child);
         }
     }
 
@@ -952,7 +961,7 @@ void LottieParser::parseVolume(LottieLayer* layer)
 {
     enterObject();
     while (auto key = nextObjectKey()) {
-        if (KEY_AS("lv")) parseProperty(layer->audio()->volume);
+        if (KEY_AS("lv")) parseProperty(layer->audio()->volume, layer);
         else skip();
     }
 }
@@ -1182,6 +1191,11 @@ LottieObject* LottieParser::parseGroup()
             group->blendMethod = (BlendMethod) getInt();
         } else skip();
     }
+    for (uint32_t i = 0; i < group->children.count; ++i) {
+        auto child = group->children[i];
+        child->order = i + 1;
+        child->container = group;
+    }
     group->prepare();
 
     return group;
@@ -1394,7 +1408,10 @@ bool LottieParser::parseEffect(LottieEffect* effect, void(LottieParser::*func)(L
             static_cast<LottieFxCustom*>(effect)->property(_objectInt(getPos(), "ty", -1)) : nullptr;
         auto slot = custom ? static_cast<int>(static_cast<LottieFxCustom*>(effect)->props.count) - 1 : idx;
         ++idx;
-        if (property) property->index = idx;
+        if (property) {
+            property->index = idx;
+            if (property->property) property->property->ix = uint8_t(std::min<unsigned>(idx, 255));
+        }
         enterObject();
         while (auto key = nextObjectKey()) {
             if (KEY_AS("v") && (!custom || property)) {
@@ -1408,9 +1425,20 @@ bool LottieParser::parseEffect(LottieEffect* effect, void(LottieParser::*func)(L
                     }
                 } else (this->*func)(effect, slot);
             }
-            else if (property && KEY_AS("ix")) property->index = getInt();
-            else if (property && KEY_AS("nm")) property->nm = djb2Encode(getString());
-            else if (property && KEY_AS("mn")) property->mn = djb2Encode(getString());
+            else if (property && KEY_AS("ix")) {
+                property->index = getInt();
+                if (property->property) property->property->ix = uint8_t(std::min<int>(std::max<int>(property->index, 0), 255));
+            }
+            else if (property && KEY_AS("nm")) {
+                tvg::free(property->name);
+                property->name = getStringCopy();
+                property->nm = djb2Encode(property->name);
+            }
+            else if (property && KEY_AS("mn")) {
+                tvg::free(property->matchName);
+                property->matchName = getStringCopy();
+                property->mn = djb2Encode(property->matchName);
+            }
             else skip();
         }
     }
@@ -1553,8 +1581,16 @@ void LottieParser::parseEffects(LottieLayer* layer)
         effect->ix = layer->effects.count + 1;
         enterObject();
         while (auto key = nextObjectKey()) {
-            if (KEY_AS("nm")) effect->nm = djb2Encode(getString());
-            else if (KEY_AS("mn")) effect->mn = djb2Encode(getString());
+            if (KEY_AS("nm")) {
+                tvg::free(effect->name);
+                effect->name = getStringCopy();
+                effect->nm = djb2Encode(effect->name);
+            }
+            else if (KEY_AS("mn")) {
+                tvg::free(effect->matchName);
+                effect->matchName = getStringCopy();
+                effect->mn = djb2Encode(effect->matchName);
+            }
             else if (KEY_AS("ix")) effect->ix = getInt();
             else if (KEY_AS("en")) effect->enable = state == kHasBool ? getBool() : getInt() != 0;
             else if (KEY_AS("ef") && effect->type != LottieEffect::Unsupported) parseEffect(effect);
@@ -1620,6 +1656,12 @@ LottieLayer* LottieParser::parseLayer(LottieRootLayer* precomp)
 
     if (shapes && layer->type != LottieLayer::Shape) violated = true;
 
+    if (layer->transform) layer->transform->container = layer;
+    for (uint32_t i = 0; i < layer->children.count; ++i) {
+        auto child = layer->children[i];
+        child->order = i + 1;
+        child->container = layer;
+    }
     layer->prepare(&color);
 
     layer->effect = !layer->effects.empty();

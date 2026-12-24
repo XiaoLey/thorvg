@@ -146,6 +146,7 @@ struct LottieProperty
     Type type;
     uint8_t ix = 0;  //property index
     unsigned long sid = 0; //property sid for slot
+    LottieObject* owner = nullptr; // object that owns this property at parse time
 
     LottieProperty(Type type = Type::Invalid) : type(type) {}
     virtual ~LottieProperty() {}

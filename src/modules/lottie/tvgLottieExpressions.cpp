@@ -7,10 +7,10 @@
  * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
  * copies of the Software, and to permit persons to whom the Software is
  * furnished to do so, subject to the following conditions:
-
+ *
  * The above copyright notice and this permission notice shall be included in all
  * copies or substantial portions of the Software.
-
+ *
  * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
  * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
  * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
@@ -33,20 +33,133 @@
 /* Internal Class Implementation                                        */
 /************************************************************************/
 
+enum class ExpKind : uint8_t
+{
+    Layer,
+    Contents,
+    Group,
+    Transform,
+    Shape,
+    Property,
+    Effects,
+    Effect,
+    CompLayer,
+    ParentGetter,
+    TransformGetter
+};
+
+enum class BasePolicy : uint8_t
+{
+    None,
+    Self,
+    Any
+};
+
+enum class EvalReason : uint8_t
+{
+    None,
+    MissingMember,
+    TypeMismatch,
+    DependencyCycle,
+    InvalidMatrix,
+    ExpressionError,
+    BudgetExceeded,
+    Cancelled
+};
+
 struct ExpContent
 {
     LottieExpression* exp;
+    LottieRootLayer* root;
+    float frameNo;
+    size_t refCnt;
+    ExpKind kind;
+    uint16_t depth = 0;
     union {
         LottieObject* obj;
         LottieEffect* effect;
         LottieProperty* property;
-        void *data;
+        LottieLayer* layer;
+        LottieGroup* group;
+        LottieTransform* transform;
+        void* data;
     };
-    float frameNo;
-    size_t refCnt;
 };
 
-static jerry_value_t _content(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt);
+struct ActiveEntry
+{
+    LottieComposition* comp;
+    LottieProperty* property;
+    float frameNo;
+};
+
+struct CacheEntry
+{
+    LottieComposition* comp;
+    LottieProperty* property;
+    float frameNo;
+    uint32_t ctxHash;
+    uint32_t slot;
+};
+
+static const char* _globalKeys[] = {
+    "comp", "thisComp", "thisLayer", "thisProperty", "time", "index",
+    "inPoint", "outPoint", "$bm_rt", "value", "valueAtTime", "velocityAtTime",
+    "speedAtTime", "key", "nearestKey", "velocity", "speed", "propertyIndex",
+    "numKeys", "wiggle", "temporalWiggle", "propertyGroup", "loopIn", "loopOut",
+    "loopInDuration", "loopOutDuration", "content", "effect", "transform",
+    "anchorPoint", "position", "scale", "rotation", "opacity", "skewAngle", "skewAxis",
+    "parent", "hasParent", "active", "toComp", "fromComp"
+};
+static constexpr uint32_t GLOBAL_KEY_COUNT = sizeof(_globalKeys) / sizeof(_globalKeys[0]);
+
+struct CallState
+{
+    LottieExpression* exp = nullptr;
+    float frameNo = 0.0f;
+    uint32_t ctxHash = 0;
+    EvalReason reason = EvalReason::None;
+    EvalReason fatalReason = EvalReason::None;
+    bool fromCache = false;
+    bool active = false;
+    bool exception = false;
+    bool cacheable = true;
+    uint32_t savedRandom = 0;
+    jerry_value_t savedGlobals[GLOBAL_KEY_COUNT] = {};
+};
+
+struct LottieEvalRuntime
+{
+    LottieExpressions* engine;
+    LottieComposition* frameComp;
+    float frameNo;
+    jerry_value_t global = 0;
+    jerry_value_t cacheHolder = 0;
+    uint32_t remaining = 4096;
+    uint32_t nextSlot = 0;
+    bool exhausted = false;
+    tvg::Array<CallState*> calls;
+    tvg::Array<ActiveEntry> active;
+    tvg::Array<CacheEntry> cache;
+
+    LottieEvalRuntime(LottieExpressions* engine, LottieComposition* comp, float frame);
+    ~LottieEvalRuntime();
+
+    CallState* current()
+    {
+        return calls.count ? calls.last() : nullptr;
+    }
+};
+
+static thread_local LottieEvalRuntime* _currentRuntime = nullptr;
+static thread_local uint32_t randomState = 0;
+
+static jerry_value_t _access(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt);
+static jerry_value_t _getter(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt);
+static jerry_value_t _toComp(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt);
+static jerry_value_t _fromComp(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt);
+static jerry_value_t _effectProperty(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt);
+static void _buildMath(jerry_value_t context);
 
 //reserved expressions specifiers
 static const char* EXP_NAME = "name";
@@ -60,7 +173,7 @@ static const char* EXP_CONTINUE = "continue";
 static const char* EXP_TIME = "time";
 static const char* EXP_VALUE = "value";
 static const char* EXP_INDEX = "index";
-static const char* EXP_EFFECT= "effect";
+static const char* EXP_EFFECT = "effect";
 static const char* EXP_SIZE = "size";
 static const char* EXP_POSITION = "position";
 
@@ -105,25 +218,29 @@ static const jerry_char_t* _magicStrings[MAGIC_STRING_COUNT];
 #undef TVG_LOTTIE_MAGIC_STRING_LIST
 
 
-static ExpContent* _expcontent(LottieExpression* exp, float frameNo, void* data, size_t refCnt = 1)
+static ExpContent* _expcontent(LottieExpression* exp, float frameNo, ExpKind kind, void* data, LottieRootLayer* root = nullptr)
 {
     auto ret = tvg::malloc<ExpContent>(sizeof(ExpContent));
     ret->exp = exp;
+    ret->root = root ? root : (exp && exp->layer ? exp->layer->precomp : nullptr);
     ret->frameNo = frameNo;
+    ret->refCnt = 1;
+    ret->kind = kind;
     ret->data = data;
-    ret->refCnt = refCnt;
     return ret;
 }
 
 
-static inline ExpContent* _expcontent(ExpContent* data)
+static void contentFree(void *native_p, struct jerry_object_native_info_t *info_p)
 {
-    ++data->refCnt;
-    return data;
+    if (--static_cast<ExpContent*>(native_p)->refCnt == 0) {
+        tvg::free(native_p);
+    }
 }
 
 
-static thread_local uint32_t randomState;
+static jerry_object_native_info_t freeCb {contentFree, 0, 0};
+
 
 static float _rand()
 {
@@ -132,22 +249,46 @@ static float _rand()
 }
 
 
+static jerry_value_t _numValueOf(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt)
+{
+    auto value = jerry_object_get_index(info->this_value, 0);
+    if (jerry_value_is_number(value)) return value;
+    jerry_value_free(value);
+    return jerry_number(NAN);
+}
+
+
+static jerry_value_t _numToString(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt)
+{
+    auto value = jerry_object_get_index(info->this_value, 0);
+    auto number = jerry_value_is_number(value) ? jerry_value_as_number(value) : NAN;
+    jerry_value_free(value);
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%.9g", number);
+    return jerry_string_sz(buf);
+}
+
+
 static jerry_value_t _number(float value)
 {
-    //OPTIMIZE: used a typed buffer instead of a object hash
+    // Keep index access for existing expressions while coercing numerically in JS operators and Math.*.
     auto obj = jerry_object();
     auto val = jerry_number(value);
     jerry_object_set_index(obj, 0, val);
     jerry_object_set_sz(obj, EXP_VALUE, val);
+    auto valueOf = jerry_function_external(_numValueOf);
+    jerry_object_set_sz(obj, "valueOf", valueOf);
+    jerry_value_free(valueOf);
+    auto toString = jerry_function_external(_numToString);
+    jerry_object_set_sz(obj, "toString", toString);
+    jerry_value_free(toString);
     jerry_value_free(val);
-
     return obj;
 }
 
 
 static jerry_value_t _point2d(const Point& pt)
 {
-    //OPTIMIZE: used a typed buffer instead of a object hash
     auto obj = jerry_object();
     auto v1 = jerry_number(pt.x);
     auto v2 = jerry_number(pt.y);
@@ -159,9 +300,24 @@ static jerry_value_t _point2d(const Point& pt)
 }
 
 
+static jerry_value_t _point3d(const Point3& pt)
+{
+    auto obj = jerry_object();
+    auto v1 = jerry_number(pt.x);
+    auto v2 = jerry_number(pt.y);
+    auto v3 = jerry_number(pt.z);
+    jerry_object_set_index(obj, 0, v1);
+    jerry_object_set_index(obj, 1, v2);
+    jerry_object_set_index(obj, 2, v3);
+    jerry_value_free(v1);
+    jerry_value_free(v2);
+    jerry_value_free(v3);
+    return obj;
+}
+
+
 static jerry_value_t _color(RGB32 rgb)
 {
-    //OPTIMIZE: used a typed buffer instead of a object hash
     auto value = jerry_object();
     auto r = jerry_number(rgb.r / 255.0f);
     auto g = jerry_number(rgb.g / 255.0f);
@@ -174,6 +330,35 @@ static jerry_value_t _color(RGB32 rgb)
     jerry_value_free(b);
     return value;
 }
+
+
+static bool _readVector(jerry_value_t obj, float* out, int& dim)
+{
+    if (jerry_value_is_number(obj)) {
+        out[0] = jerry_value_as_number(obj);
+        out[1] = out[2] = 0.0f;
+        dim = 1;
+        return true;
+    }
+    if (!jerry_value_is_object(obj)) return false;
+    dim = 0;
+    for (int i = 0; i < 3; ++i) {
+        auto item = jerry_object_get_index(obj, i);
+        if (jerry_value_is_undefined(item)) {
+            jerry_value_free(item);
+            break;
+        }
+        if (!jerry_value_is_number(item)) {
+            jerry_value_free(item);
+            return false;
+        }
+        out[i] = jerry_value_as_number(item);
+        ++dim;
+        jerry_value_free(item);
+    }
+    return dim > 0;
+}
+
 
 // return true if the number is 1d otherwise 2d, return false
 static bool _number(jerry_value_t obj, Point& out)
@@ -194,14 +379,17 @@ static bool _number(jerry_value_t obj, Point& out)
     out.x = jerry_value_is_number(v1) ? jerry_value_as_number(v1) : NAN;
     jerry_value_free(v1);
 
-    if (jerry_value_is_undefined(v2)) return true;
+    if (jerry_value_is_undefined(v2)) {
+        jerry_value_free(v2);
+        return true;
+    }
     out.y = jerry_value_is_number(v2) ? jerry_value_as_number(v2) : NAN;
     jerry_value_free(v2);
 
     return false;
 }
 
-// TODO: may need to replace with _number(jerry_value_t obj, Point& out)
+
 static float _number(jerry_value_t obj)
 {
     if (jerry_value_is_number(obj)) return jerry_value_as_number(obj);
@@ -219,7 +407,8 @@ static Point _point2d(jerry_value_t obj)
     if (!jerry_value_is_object(obj)) return {0.0f, 0.0f};
     auto v1 = jerry_object_get_index(obj, 0);
     auto v2 = jerry_object_get_index(obj, 1);
-    Point pt = {jerry_value_as_number(v1), jerry_value_as_number(v2)};
+    Point pt = {jerry_value_is_number(v1) ? jerry_value_as_number(v1) : NAN,
+                jerry_value_is_number(v2) ? jerry_value_as_number(v2) : NAN};
     jerry_value_free(v1);
     jerry_value_free(v2);
     return pt;
@@ -245,42 +434,15 @@ static RGB32 _color(jerry_value_t obj)
 }
 
 
-static void contentFree(void *native_p, struct jerry_object_native_info_t *info_p)
-{
-    if (--static_cast<ExpContent*>(native_p)->refCnt == 0) {
-        tvg::free(native_p);
-    }
-}
-
-
-static jerry_object_native_info_t freeCb {contentFree, 0, 0};
-
-
 static char* _name(jerry_value_t args)
 {
     auto arg0 = jerry_value_to_string(args);
     auto len = jerry_string_length(arg0) * 3;
-    auto name = tvg::malloc<jerry_char_t>(len * sizeof(jerry_char_t) + 1);
+    auto name = tvg::malloc<jerry_char_t>(len + 1);
     len = jerry_string_to_buffer(arg0, JERRY_ENCODING_UTF8, name, len);
     name[len] = '\0';
     jerry_value_free(arg0);
     return (char*) name;
-}
-
-
-static unsigned long _idByName(jerry_value_t args)
-{
-    auto name = _name(args);
-    auto id = djb2Encode(name);
-    tvg::free(name);
-    return id;
-}
-
-
-static jerry_value_t _toComp(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt)
-{
-    auto layer = static_cast<LottieLayer*>(jerry_object_get_native_ptr(info->function, nullptr));
-    return _point2d(_point2d(args[0]) * layer->cache.matrix);
 }
 
 
@@ -292,15 +454,88 @@ static jerry_value_t _point(const Point& v)
 }
 
 
-static jerry_value_t _buildValue(float frameNo, LottieProperty* property)
+static void _setNumber(jerry_value_t obj, const char* key, float value)
 {
+    auto val = jerry_number(value);
+    jerry_object_set_sz(obj, key, val);
+    jerry_value_free(val);
+}
+
+
+static void _setBool(jerry_value_t obj, const char* key, bool value)
+{
+    auto val = jerry_boolean(value);
+    jerry_object_set_sz(obj, key, val);
+    jerry_value_free(val);
+}
+
+
+static void _setString(jerry_value_t obj, const char* key, const char* value)
+{
+    auto val = jerry_string_sz(value ? value : "");
+    jerry_object_set_sz(obj, key, val);
+    jerry_value_free(val);
+}
+
+
+static void _setValue(jerry_value_t obj, const char* key, jerry_value_t value)
+{
+    jerry_object_set_sz(obj, key, value);
+}
+
+
+static jerry_value_t _method(jerry_external_handler_t handler, ExpContent* data)
+{
+    auto fn = jerry_function_external(handler);
+    jerry_object_set_native_ptr(fn, &freeCb, data);
+    return fn;
+}
+
+
+static void _setMethod(jerry_value_t obj, const char* key, jerry_external_handler_t handler, ExpContent* data)
+{
+    auto fn = _method(handler, data);
+    jerry_object_set_sz(obj, key, fn);
+    jerry_value_free(fn);
+}
+
+
+static void _addGetter(jerry_value_t descs, const char* key, jerry_external_handler_t handler, ExpContent* data)
+{
+    auto desc = jerry_object();
+    auto fn = jerry_function_external(handler);
+    jerry_object_set_native_ptr(fn, &freeCb, data);
+    jerry_object_set_sz(desc, "get", fn);
+    jerry_object_set_sz(descs, key, desc);
+    jerry_value_free(fn);
+    jerry_value_free(desc);
+}
+
+
+static void _applyGetters(LottieEvalRuntime* rt, jerry_value_t obj, jerry_value_t descs)
+{
+    static const char code[] = "(function(){Object.defineProperties(__tvgBatchObj,__tvgBatchDesc);})()";
+    auto objValue = jerry_object_set_sz(rt->global, "__tvgBatchObj", obj);
+    jerry_value_free(objValue);
+    auto descValue = jerry_object_set_sz(rt->global, "__tvgBatchDesc", descs);
+    jerry_value_free(descValue);
+    auto result = jerry_eval((const jerry_char_t*)code, sizeof(code) - 1, JERRY_PARSE_NO_OPTS);
+    jerry_value_free(result);
+    auto undef = jerry_undefined();
+    jerry_object_set_sz(rt->global, "__tvgBatchObj", undef);
+    jerry_object_set_sz(rt->global, "__tvgBatchDesc", undef);
+}
+
+
+static jerry_value_t _baseValue(float frameNo, LottieProperty* property)
+{
+    if (!property) return jerry_undefined();
     switch (property->type) {
         case LottieProperty::Type::Integer: return _number((float)(*static_cast<LottieInteger*>(property))(frameNo));
         case LottieProperty::Type::Float: return _number((*static_cast<LottieFloat*>(property))(frameNo));
         case LottieProperty::Type::Scalar: return _point((*static_cast<LottieScalar*>(property))(frameNo));
         case LottieProperty::Type::Vector: return _point((*static_cast<LottieVector*>(property))(frameNo));
-        case LottieProperty::Type::PathSet:
-        {
+        case LottieProperty::Type::PathSet: {
             auto obj = jerry_object();
             jerry_object_set_native_ptr(obj, &LottieExpressions::pathTag, property);
             return obj;
@@ -311,286 +546,914 @@ static jerry_value_t _buildValue(float frameNo, LottieProperty* property)
             const auto& doc = (*static_cast<LottieTextDoc*>(property))(frameNo);
             return doc.text ? jerry_string_sz(doc.text) : jerry_string_sz("");
         }
+        case LottieProperty::Type::Scalar3: return _point3d((*static_cast<LottieScalar3*>(property))(frameNo));
         default: TVGERR("LOTTIE", "Non supported type for value? = %d", (int) property->type);
     }
     return jerry_undefined();
 }
 
 
-static void _buildTransform(jerry_value_t context, float frameNo, LottieTransform* transform)
+static jerry_value_t _buildLayerObject(LottieEvalRuntime* rt, float frameNo, LottieLayer* layer, LottieRootLayer* root, LottieExpression* exp, int depth = 0);
+static jerry_value_t _buildGroupObject(LottieEvalRuntime* rt, float frameNo, LottieGroup* group, LottieExpression* exp);
+static jerry_value_t _buildContentsObject(LottieEvalRuntime* rt, float frameNo, LottieGroup* group, LottieExpression* exp);
+static jerry_value_t _buildTransformObject(LottieEvalRuntime* rt, float frameNo, LottieTransform* transform, LottieExpression* exp, bool dynamic = true);
+static jerry_value_t _buildObject(LottieEvalRuntime* rt, float frameNo, LottieObject* obj, LottieExpression* exp);
+static jerry_value_t _buildEffectsObject(LottieEvalRuntime* rt, float frameNo, LottieLayer* layer, LottieExpression* exp);
+static jerry_value_t _buildEffectObject(LottieEvalRuntime* rt, float frameNo, LottieEffect* effect, LottieExpression* exp);
+static jerry_value_t _buildThisProperty(LottieEvalRuntime* rt, float frameNo, LottieExpression* exp);
+static jerry_value_t _buildPropertyValue(LottieEvalRuntime* rt, float frameNo, LottieProperty* property, LottieExpression* exp, BasePolicy policy);
+static void _buildPropertyBindings(LottieEvalRuntime* rt, jerry_value_t target, float frameNo, LottieExpression* exp);
+static void _populateTransformFields(LottieEvalRuntime* rt, jerry_value_t target, float frameNo, LottieTransform* transform, LottieExpression* exp, BasePolicy policy, bool dynamic = true);
+
+
+static bool _isActive(LottieEvalRuntime* rt, LottieComposition* comp, LottieProperty* prop, float frameNo)
 {
-    if (!transform) return;
-
-    auto obj = jerry_object();
-    jerry_object_set_sz(context, "transform", obj);
-
-    auto anchorPoint = _point(transform->anchor(frameNo));
-    jerry_object_set_sz(obj, "anchorPoint", anchorPoint);
-    jerry_value_free(anchorPoint);
-
-    auto position = _point(transform->position(frameNo));
-    jerry_object_set_sz(obj, "position", position);
-    jerry_value_free(position);
-
-    auto scale = _point(transform->scale(frameNo));
-    jerry_object_set_sz(obj, "scale", scale);
-    jerry_value_free(scale);
-
-    auto rotation = jerry_number(transform->rotation(frameNo));
-    jerry_object_set_sz(obj, "rotation", rotation);
-    jerry_value_free(rotation);
-
-    auto opacity = jerry_number(transform->opacity(frameNo) / 2.55f);
-    jerry_object_set_sz(obj, "opacity", opacity);
-    jerry_value_free(opacity);
-
-    jerry_value_free(obj);
+    for (uint32_t i = 0; i < rt->active.count; ++i) {
+        auto& entry = rt->active[i];
+        if (entry.comp == comp && entry.property == prop && entry.frameNo == frameNo) return true;
+    }
+    return false;
 }
 
 
-static jerry_value_t _buildGroup(LottieGroup* group, float frameNo)
+static uint32_t _contextHash(LottieEvalRuntime* rt, LottieExpression* exp, float frameNo)
 {
-    auto obj = jerry_function_external(_content);
+    uint64_t tokens[64];
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < rt->active.count; ++i) {
+        auto& entry = rt->active[i];
+        if (entry.comp == exp->comp && entry.property == exp->property && entry.frameNo == frameNo) continue;
+        if (!entry.property || !entry.property->owner || entry.property->owner->type != LottieObject::Transform) continue;
+        uint32_t bits;
+        memcpy(&bits, &entry.frameNo, sizeof(bits));
+        uint64_t token = reinterpret_cast<uint64_t>(entry.property);
+        token ^= (uint64_t(bits) << 32) | uint32_t(reinterpret_cast<uintptr_t>(entry.comp));
+        if (count < 64) {
+            uint32_t at = count++;
+            while (at > 0 && tokens[at - 1] > token) {
+                tokens[at] = tokens[at - 1];
+                --at;
+            }
+            tokens[at] = token;
+        }
+    }
+    uint32_t hash = 2166136261u;
+    for (uint32_t i = 0; i < count; ++i) {
+        hash = (hash ^ uint32_t(tokens[i])) * 16777619u;
+        hash = (hash ^ uint32_t(tokens[i] >> 32)) * 16777619u;
+    }
+    return hash;
+}
 
-    //attach a transform
-    for (auto& p : group->children) {
-        if (p->type == LottieObject::Type::Transform) {
-            _buildTransform(obj, frameNo, static_cast<LottieTransform*>(p));
+
+static bool _cacheFind(LottieEvalRuntime* rt, LottieComposition* comp, LottieProperty* prop, float frameNo, uint32_t ctxHash, uint32_t& slot)
+{
+    for (uint32_t i = 0; i < rt->cache.count; ++i) {
+        auto& entry = rt->cache[i];
+        if (entry.comp == comp && entry.property == prop && entry.frameNo == frameNo && entry.ctxHash == ctxHash) {
+            slot = entry.slot;
+            return true;
+        }
+    }
+    return false;
+}
+
+
+static jerry_value_t _evaluateExpression(LottieEvalRuntime* rt, float frameNo, LottieExpression* exp);
+
+
+static jerry_value_t _propertyValue(LottieEvalRuntime* rt, float frameNo, LottieProperty* property, LottieExpression* exp, BasePolicy policy)
+{
+    if (!property) return jerry_undefined();
+    auto call = rt->current();
+    auto comp = property->exp ? property->exp->comp : (exp ? exp->comp : nullptr);
+    if (property->exp) {
+        if (_isActive(rt, comp, property, frameNo)) {
+            bool allow = policy == BasePolicy::Any ||
+                         (policy == BasePolicy::Self && call && call->exp && call->exp->property == property && call->frameNo == frameNo);
+            if (allow) {
+                return _baseValue(frameNo, property);
+            }
+            if (call && call->fatalReason == EvalReason::None) call->fatalReason = EvalReason::DependencyCycle;
+            return jerry_undefined();
+        }
+        LottieExpressions::Evaluation eval(*rt->engine, frameNo, property->exp);
+        auto inner = static_cast<CallState*>(eval.state);
+        if ((inner && (inner->fatalReason != EvalReason::None || inner->exception)) || (rt->exhausted)) {
+            if (inner && inner->fatalReason != EvalReason::None && call && call->fatalReason == EvalReason::None) {
+                call->fatalReason = inner->fatalReason;
+            }
+            return eval.take();
+        }
+        eval.accept();
+        return eval.take();
+    }
+    return _baseValue(frameNo, property);
+}
+
+
+static jerry_value_t _getter(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt)
+{
+    auto data = static_cast<ExpContent*>(jerry_object_get_native_ptr(info->function, &freeCb));
+    if (!data || !_currentRuntime) return jerry_undefined();
+    auto rt = _currentRuntime;
+    if (data->kind == ExpKind::Property) {
+        return _propertyValue(rt, data->frameNo, data->property, data->exp, BasePolicy::Any);
+    }
+    if (data->kind == ExpKind::TransformGetter) {
+        auto transform = static_cast<LottieTransform*>(data->data);
+        return transform ? _buildTransformObject(rt, data->frameNo, transform, data->exp) : jerry_undefined();
+    }
+    if (data->kind == ExpKind::ParentGetter) {
+        auto layer = data->layer;
+        if (!layer || !layer->parent || data->depth >= 64) return jerry_undefined();
+        return _buildLayerObject(rt, data->frameNo, layer->parent, data->root, data->exp, data->depth + 1);
+    }
+    return jerry_undefined();
+}
+
+
+static bool _matchName(const char* value, const char* name)
+{
+    return value && name && !strcmp(value, name);
+}
+
+
+static bool _objectNameMatches(LottieObject* obj, const char* name)
+{
+    return obj && (_matchName(obj->name, name) || _matchName(obj->matchName, name));
+}
+
+
+static LottieLayer* _layerByName(LottieRootLayer* root, const char* name)
+{
+    if (!root || !name) return nullptr;
+    for (auto& p : root->children) {
+        if (p->type != LottieObject::Layer) continue;
+        auto layer = static_cast<LottieLayer*>(p);
+        if (_matchName(layer->name, name) || _matchName(layer->matchName, name)) return layer;
+    }
+    return nullptr;
+}
+
+
+static LottieLayer* _layerByIndex(LottieRootLayer* root, int index)
+{
+    if (!root) return nullptr;
+    for (auto& p : root->children) {
+        if (p->type != LottieObject::Layer) continue;
+        auto layer = static_cast<LottieLayer*>(p);
+        if (layer->ix == index) return layer;
+    }
+    return nullptr;
+}
+
+
+static LottieObject* _contentByName(LottieGroup* group, const char* name, bool recursive)
+{
+    if (!group || !name) return nullptr;
+    if (_objectNameMatches(group, name)) return group;
+
+    // The parser records original sibling order; trimpath preparation could have reordered children.
+    uint32_t count = group->children.count;
+    for (uint32_t order = 1; order <= count; ++order) {
+        for (uint32_t i = 0; i < count; ++i) {
+            auto child = group->children[i];
+            if (child->order != (int32_t)order) continue;
+            if (_objectNameMatches(child, name)) return child;
             break;
         }
     }
-    jerry_object_set_native_ptr(obj, &freeCb, _expcontent(nullptr, frameNo, group));
+    if (!recursive) return nullptr;
+
+    for (uint32_t order = 1; order <= count; ++order) {
+        for (uint32_t i = 0; i < count; ++i) {
+            auto child = group->children[i];
+            if (child->order != (int32_t)order) continue;
+            if (child->type == LottieObject::Group || child->type == LottieObject::Layer) {
+                if (auto ret = _contentByName(static_cast<LottieGroup*>(child), name, true)) return ret;
+            }
+            break;
+        }
+    }
+    return nullptr;
+}
+
+
+static LottieObject* _contentByOrder(LottieGroup* group, int index)
+{
+    if (!group || index <= 0) return nullptr;
+    int rank = 0;
+    uint32_t count = group->children.count;
+    for (uint32_t order = 1; order <= count; ++order) {
+        for (uint32_t i = 0; i < count; ++i) {
+            auto child = group->children[i];
+            if (child->order != (int32_t)order) continue;
+            if (child->type == LottieObject::Transform) break;
+            if (++rank == index) return child;
+            break;
+        }
+    }
+    return nullptr;
+}
+
+
+static LottieTransform* _groupTransform(LottieGroup* group)
+{
+    if (!group) return nullptr;
+    for (auto& p : group->children) {
+        if (p->type == LottieObject::Transform) return static_cast<LottieTransform*>(p);
+    }
+    return nullptr;
+}
+
+
+static bool _propNames(LottieObject* owner, LottieProperty* prop, const char*& display, const char*& match)
+{
+    if (!owner || !prop) return false;
+    auto set = [&](LottieProperty* candidate, const char* d, const char* m) {
+        if (candidate == prop) {
+            display = d;
+            match = m;
+            return true;
+        }
+        return false;
+    };
+    switch (owner->type) {
+        case LottieObject::Transform: {
+            auto t = static_cast<LottieTransform*>(owner);
+            if (set(&t->anchor, "Anchor Point", "ADBE Anchor Point")) return true;
+            if (set(&t->position, "Position", "ADBE Position")) return true;
+            if (set(&t->scale, "Scale", "ADBE Scale")) return true;
+            if (set(&t->rotation, "Rotation", "ADBE Rotate Z")) return true;
+            if (set(&t->opacity, "Opacity", "ADBE Opacity")) return true;
+            if (set(&t->skewAngle, "Skew", "ADBE Skew")) return true;
+            if (set(&t->skewAxis, "Skew Axis", "ADBE Skew Axis")) return true;
+            if (t->coords) {
+                if (set(&t->coords->x, "X Position", "ADBE Position")) return true;
+                if (set(&t->coords->y, "Y Position", "ADBE Position")) return true;
+            }
+            if (t->ddd) {
+                if (set(&t->ddd->rx, "X Rotation", "ADBE Rotate X")) return true;
+                if (set(&t->ddd->ry, "Y Rotation", "ADBE Rotate Y")) return true;
+                if (set(&t->ddd->orient, "Orientation", "ADBE Orientation")) return true;
+            }
+            return false;
+        }
+        case LottieObject::Polystar: {
+            auto s = static_cast<LottiePolyStar*>(owner);
+            if (set(&s->position, "Position", "ADBE Vector Position")) return true;
+            if (set(&s->innerRadius, "Inner Radius", "ADBE Vector Polystar Inner Radius")) return true;
+            if (set(&s->outerRadius, "Outer Radius", "ADBE Vector Polystar Outer Radius")) return true;
+            if (set(&s->innerRoundness, "Inner Roundness", "ADBE Vector Polystar Inner Roundness")) return true;
+            if (set(&s->outerRoundness, "Outer Roundness", "ADBE Vector Polystar Outer Roundness")) return true;
+            if (set(&s->rotation, "Rotation", "ADBE Vector Rotation")) return true;
+            if (set(&s->ptsCnt, "Points", "ADBE Vector Polystar Points")) return true;
+            return false;
+        }
+        case LottieObject::Trimpath: {
+            auto t = static_cast<LottieTrimpath*>(owner);
+            if (set(&t->start, "Start", "ADBE Vector Trim Start")) return true;
+            if (set(&t->end, "End", "ADBE Vector Trim End")) return true;
+            if (set(&t->offset, "Offset", "ADBE Vector Trim Offset")) return true;
+            return false;
+        }
+        case LottieObject::Rect: {
+            auto r = static_cast<LottieRect*>(owner);
+            if (set(&r->position, "Position", "ADBE Vector Position")) return true;
+            if (set(&r->size, "Size", "ADBE Vector Rect Size")) return true;
+            if (set(&r->radius, "Roundness", "ADBE Vector Rect Roundness")) return true;
+            return false;
+        }
+        case LottieObject::Ellipse: {
+            auto e = static_cast<LottieEllipse*>(owner);
+            if (set(&e->position, "Position", "ADBE Vector Position")) return true;
+            if (set(&e->size, "Size", "ADBE Vector Ellipse Size")) return true;
+            return false;
+        }
+        case LottieObject::Path:
+            return set(&static_cast<LottiePath*>(owner)->pathset, "Path", "ADBE Vector Shape");
+        case LottieObject::SolidFill: {
+            auto f = static_cast<LottieSolidFill*>(owner);
+            if (set(&f->color, "Color", "ADBE Vector Fill Color")) return true;
+            if (set(&f->opacity, "Opacity", "ADBE Vector Fill Opacity")) return true;
+            return false;
+        }
+        case LottieObject::SolidStroke: {
+            auto s = static_cast<LottieSolidStroke*>(owner);
+            if (set(&s->color, "Color", "ADBE Vector Stroke Color")) return true;
+            if (set(&s->opacity, "Opacity", "ADBE Vector Stroke Opacity")) return true;
+            if (set(&s->width, "Stroke Width", "ADBE Vector Stroke Line Width")) return true;
+            return false;
+        }
+        case LottieObject::GradientFill: {
+            auto g = static_cast<LottieGradientFill*>(owner);
+            if (set(&g->start, "Start Point", "ADBE Vector Grad Start Point")) return true;
+            if (set(&g->end, "End Point", "ADBE Vector Grad End Point")) return true;
+            if (set(&g->height, "Highlight Length", "ADBE Vector Grad Highlight Length")) return true;
+            if (set(&g->angle, "Highlight Angle", "ADBE Vector Grad Highlight Angle")) return true;
+            if (set(&g->opacity, "Opacity", "ADBE Vector Grad Opacity")) return true;
+            return false;
+        }
+        case LottieObject::GradientStroke: {
+            auto g = static_cast<LottieGradientStroke*>(owner);
+            if (set(&g->start, "Start Point", "ADBE Vector Grad Start Point")) return true;
+            if (set(&g->end, "End Point", "ADBE Vector Grad End Point")) return true;
+            if (set(&g->height, "Highlight Length", "ADBE Vector Grad Highlight Length")) return true;
+            if (set(&g->angle, "Highlight Angle", "ADBE Vector Grad Highlight Angle")) return true;
+            if (set(&g->opacity, "Opacity", "ADBE Vector Grad Opacity")) return true;
+            if (set(&g->width, "Stroke Width", "ADBE Vector Stroke Line Width")) return true;
+            return false;
+        }
+        default: return false;
+    }
+}
+
+
+static LottieProperty* _propertyByName(LottieObject* owner, const char* name)
+{
+    if (!owner || !name) return nullptr;
+    for (uint16_t ix = 1; ix < 64; ++ix) {
+        auto prop = owner->property(ix);
+        if (!prop) continue;
+        const char* display = nullptr;
+        const char* match = nullptr;
+        if (_propNames(owner, prop, display, match) && (_matchName(display, name) || _matchName(match, name))) return prop;
+    }
+    return nullptr;
+}
+
+
+static LottieObject* _matchNameObject(LottieObject* owner, const char* name)
+{
+    if (!owner) return nullptr;
+    if (_matchName(name, "ADBE Vector Transform Group") || _matchName(name, "Transform")) {
+        if (owner->type == LottieObject::Group || owner->type == LottieObject::Layer) {
+            return _groupTransform(static_cast<LottieGroup*>(owner));
+        }
+    }
+    return nullptr;
+}
+
+
+static jerry_value_t _makeAccessObject(LottieEvalRuntime* rt, float frameNo, LottieExpression* exp, ExpKind kind, void* data, LottieRootLayer* root = nullptr)
+{
+    auto fn = jerry_function_external(_access);
+    auto content = _expcontent(exp, frameNo, kind, data, root);
+    jerry_object_set_native_ptr(fn, &freeCb, content);
+    return fn;
+}
+
+
+static void _populateTransformFields(LottieEvalRuntime* rt, jerry_value_t target, float frameNo, LottieTransform* transform, LottieExpression* exp, BasePolicy policy, bool dynamic)
+{
+    if (!transform) return;
+    // Eager property population must never turn an outer transform dependency into
+    // a false cycle; matrices use the pre-expression base of active properties.
+    policy = BasePolicy::Any;
+    auto value = [&](LottieProperty* prop) {
+        return dynamic ? _propertyValue(rt, frameNo, prop, exp, policy) : _baseValue(frameNo, prop);
+    };
+    auto anchor = value(&transform->anchor);
+    jerry_object_set_sz(target, "anchorPoint", anchor);
+    jerry_value_free(anchor);
+
+    auto position = value(&transform->position);
+    jerry_object_set_sz(target, EXP_POSITION, position);
+    jerry_value_free(position);
+
+    auto scale = value(&transform->scale);
+    jerry_object_set_sz(target, "scale", scale);
+    jerry_value_free(scale);
+
+    auto rotation = value(&transform->rotation);
+    jerry_object_set_sz(target, "rotation", rotation);
+    jerry_value_free(rotation);
+
+    auto opacity = value(&transform->opacity);
+    jerry_object_set_sz(target, "opacity", opacity);
+    jerry_value_free(opacity);
+
+    if (transform->skewAngle.ix || transform->skewAngle.frames) {
+        auto skew = value(&transform->skewAngle);
+        jerry_object_set_sz(target, "skewAngle", skew);
+        jerry_value_free(skew);
+    }
+    if (transform->skewAxis.ix || transform->skewAxis.frames) {
+        auto axis = value(&transform->skewAxis);
+        jerry_object_set_sz(target, "skewAxis", axis);
+        jerry_value_free(axis);
+    }
+}
+
+
+static jerry_value_t _buildTransformObject(LottieEvalRuntime* rt, float frameNo, LottieTransform* transform, LottieExpression* exp, bool dynamic)
+{
+    if (!transform) return jerry_undefined();
+    auto obj = _makeAccessObject(rt, frameNo, exp, ExpKind::Transform, transform);
+    auto name = transform->name ? transform->name : "Transform";
+    _setString(obj, "_name", name);
+    _setNumber(obj, "propertyIndex", 3.0f);
+    jerry_object_set_sz(obj, EXP_CONTENT, obj);
+    auto descs = jerry_object();
+    auto add = [&](const char* key, LottieProperty* prop) {
+        if (prop) _addGetter(descs, key, _getter, _expcontent(exp, frameNo, ExpKind::Property, prop));
+    };
+    add("anchorPoint", &transform->anchor);
+    add(EXP_POSITION, &transform->position);
+    add("scale", &transform->scale);
+    add("rotation", &transform->rotation);
+    add("opacity", &transform->opacity);
+    add("skewAngle", &transform->skewAngle);
+    add("skewAxis", &transform->skewAxis);
+    _applyGetters(rt, obj, descs);
+    jerry_value_free(descs);
+    return obj;
+}
+
+
+static jerry_value_t _buildGroupObject(LottieEvalRuntime* rt, float frameNo, LottieGroup* group, LottieExpression* exp)
+{
+    auto obj = _makeAccessObject(rt, frameNo, exp, ExpKind::Group, group);
+    _setString(obj, "_name", group->name ? group->name : "");
+    if (group->matchName) _setString(obj, "matchName", group->matchName);
+    _setNumber(obj, "propertyIndex", (float)group->propertyIndex);
+    jerry_object_set_sz(obj, EXP_CONTENT, obj);
+    auto transform = _groupTransform(group);
+    if (transform) {
+        auto descs = jerry_object();
+        _addGetter(descs, "transform", _getter, _expcontent(exp, frameNo, ExpKind::TransformGetter, transform));
+        _applyGetters(rt, obj, descs);
+        jerry_value_free(descs);
+    }
+    return obj;
+}
+
+
+static jerry_value_t _buildContentsObject(LottieEvalRuntime* rt, float frameNo, LottieGroup* group, LottieExpression* exp)
+{
+    auto obj = _makeAccessObject(rt, frameNo, exp, ExpKind::Contents, group);
+    _setNumber(obj, "propertyIndex", 2.0f);
+    _setString(obj, "_name", "Contents");
     jerry_object_set_sz(obj, EXP_CONTENT, obj);
     return obj;
 }
 
 
-static jerry_value_t _buildPolystar(LottiePolyStar* polystar, float frameNo)
+static jerry_value_t _buildShapeObject(LottieEvalRuntime* rt, float frameNo, LottieObject* object, LottieExpression* exp)
 {
-    auto obj = jerry_object();
-    auto position = jerry_object();
-    jerry_object_set_native_ptr(position, nullptr, &polystar->position);
-    jerry_object_set_sz(obj, "position", position);
-    jerry_value_free(position);
-    auto innerRadius = jerry_number(polystar->innerRadius(frameNo));
-    jerry_object_set_sz(obj, "innerRadius", innerRadius);
-    jerry_value_free(innerRadius);
-    auto outerRadius = jerry_number(polystar->outerRadius(frameNo));
-    jerry_object_set_sz(obj, "outerRadius", outerRadius);
-    jerry_value_free(outerRadius);
-    auto innerRoundness = jerry_number(polystar->innerRoundness(frameNo));
-    jerry_object_set_sz(obj, "innerRoundness", innerRoundness);
-    jerry_value_free(innerRoundness);
-    auto outerRoundness = jerry_number(polystar->outerRoundness(frameNo));
-    jerry_object_set_sz(obj, "outerRoundness", outerRoundness);
-    jerry_value_free(outerRoundness);
-    auto rotation = jerry_number(polystar->rotation(frameNo));
-    jerry_object_set_sz(obj, "rotation", rotation);
-    jerry_value_free(rotation);
-    auto ptsCnt = jerry_number(polystar->ptsCnt(frameNo));
-    jerry_object_set_sz(obj, "points", ptsCnt);
-    jerry_value_free(ptsCnt);
+    if (object->type == LottieObject::Path) {
+        auto path = static_cast<LottiePath*>(object);
+        auto obj = _baseValue(frameNo, &path->pathset);
+        jerry_object_set_sz(obj, "path", obj);
+        if (path->name) _setString(obj, "_name", path->name);
+        return obj;
+    }
 
+    auto obj = _makeAccessObject(rt, frameNo, exp, ExpKind::Shape, object);
+    _setString(obj, "_name", object->name ? object->name : "");
+    if (object->matchName) _setString(obj, "matchName", object->matchName);
+    _setNumber(obj, "propertyIndex", (float)object->propertyIndex);
+    jerry_object_set_sz(obj, EXP_CONTENT, obj);
+
+    auto descs = jerry_object();
+    auto setProp = [&](const char* key, LottieProperty* prop) {
+        if (!prop) return;
+        _addGetter(descs, key, _getter, _expcontent(exp, frameNo, ExpKind::Property, prop));
+    };
+
+    switch (object->type) {
+        case LottieObject::Polystar: {
+            auto star = static_cast<LottiePolyStar*>(object);
+            setProp(EXP_POSITION, &star->position);
+            setProp("innerRadius", &star->innerRadius);
+            setProp("outerRadius", &star->outerRadius);
+            setProp("innerRoundness", &star->innerRoundness);
+            setProp("outerRoundness", &star->outerRoundness);
+            setProp("rotation", &star->rotation);
+            setProp("points", &star->ptsCnt);
+            break;
+        }
+        case LottieObject::Rect: {
+            auto rect = static_cast<LottieRect*>(object);
+            setProp(EXP_SIZE, &rect->size);
+            setProp(EXP_POSITION, &rect->position);
+            setProp("roundness", &rect->radius);
+            break;
+        }
+        case LottieObject::Ellipse: {
+            auto ellipse = static_cast<LottieEllipse*>(object);
+            setProp(EXP_SIZE, &ellipse->size);
+            setProp(EXP_POSITION, &ellipse->position);
+            break;
+        }
+        case LottieObject::Trimpath: {
+            auto trim = static_cast<LottieTrimpath*>(object);
+            setProp("start", &trim->start);
+            setProp("end", &trim->end);
+            setProp(EXP_OFFSET, &trim->offset);
+            break;
+        }
+        case LottieObject::SolidFill: {
+            auto fill = static_cast<LottieSolidFill*>(object);
+            setProp("color", &fill->color);
+            setProp("opacity", &fill->opacity);
+            break;
+        }
+        case LottieObject::SolidStroke: {
+            auto stroke = static_cast<LottieSolidStroke*>(object);
+            setProp("color", &stroke->color);
+            setProp("opacity", &stroke->opacity);
+            setProp("strokeWidth", &stroke->width);
+            break;
+        }
+        default: break;
+    }
+    _applyGetters(rt, obj, descs);
+    jerry_value_free(descs);
     return obj;
 }
 
 
-static jerry_value_t _buildRect(LottieRect* rect, float frameNo)
+static jerry_value_t _buildObject(LottieEvalRuntime* rt, float frameNo, LottieObject* object, LottieExpression* exp)
 {
-    auto obj = jerry_object();
-    auto size = _buildValue(frameNo, &rect->size);
-    jerry_object_set_sz(obj, EXP_SIZE, size);
-    jerry_value_free(size);
-    auto position = _buildValue(frameNo, &rect->position);
-    jerry_object_set_sz(obj, EXP_POSITION, position);
-    jerry_value_free(position);
-    auto roundness = jerry_number(rect->radius(frameNo));
-    jerry_object_set_sz(obj, "roundness", roundness);
-    jerry_value_free(roundness);
+    if (!object) return jerry_undefined();
+    if (object->type == LottieObject::Layer) return _buildLayerObject(rt, frameNo, static_cast<LottieLayer*>(object), static_cast<LottieLayer*>(object)->precomp, exp);
+    if (object->type == LottieObject::Group) return _buildGroupObject(rt, frameNo, static_cast<LottieGroup*>(object), exp);
+    if (object->type == LottieObject::Transform) return _buildTransformObject(rt, frameNo, static_cast<LottieTransform*>(object), exp);
+    return _buildShapeObject(rt, frameNo, object, exp);
+}
 
+
+static jerry_value_t _buildEffectsObject(LottieEvalRuntime* rt, float frameNo, LottieLayer* layer, LottieExpression* exp)
+{
+    auto obj = _makeAccessObject(rt, frameNo, exp, ExpKind::Effects, layer);
+    _setNumber(obj, "numProperties", (float)layer->effects.count);
     return obj;
 }
 
 
-static jerry_value_t _buildEllipse(LottieEllipse* ellipse, float frameNo)
+static jerry_value_t _buildEffectObject(LottieEvalRuntime* rt, float frameNo, LottieEffect* effect, LottieExpression* exp)
 {
-    auto obj = jerry_object();
-    auto size = _buildValue(frameNo, &ellipse->size);
-    jerry_object_set_sz(obj, EXP_SIZE, size);
-    jerry_value_free(size);
-    auto position = _buildValue(frameNo, &ellipse->position);
-    jerry_object_set_sz(obj, EXP_POSITION, position);
-    jerry_value_free(position);
-
+    auto obj = _makeAccessObject(rt, frameNo, exp, ExpKind::Effect, effect);
+    if (effect->name) _setString(obj, "_name", effect->name);
+    if (effect->matchName) _setString(obj, "matchName", effect->matchName);
+    _setNumber(obj, "propertyIndex", (float)effect->ix);
     return obj;
 }
 
 
-static jerry_value_t _buildTrimpath(LottieTrimpath* trimpath, float frameNo)
+static jerry_value_t _buildLayerObject(LottieEvalRuntime* rt, float frameNo, LottieLayer* layer, LottieRootLayer* root, LottieExpression* exp, int depth)
 {
-    jerry_value_t obj = jerry_object();
-    auto start = jerry_number(trimpath->start(frameNo));
-    jerry_object_set_sz(obj, "start", start);
-    jerry_value_free(start);
-    auto end = jerry_number(trimpath->end(frameNo));
-    jerry_object_set_sz(obj, "end", end);
-    jerry_value_free(end);
-    auto offset = jerry_number(trimpath->offset(frameNo));
-    jerry_object_set_sz(obj, EXP_OFFSET, offset);
-    jerry_value_free(offset);
+    auto obj = _makeAccessObject(rt, frameNo, exp, ExpKind::Layer, layer, root);
+    _setString(obj, "_name", layer->name ? layer->name : "");
+    if (layer->matchName) _setString(obj, "matchName", layer->matchName);
+    _setNumber(obj, EXP_WIDTH, layer->w);
+    _setNumber(obj, EXP_HEIGHT, layer->h);
+    _setNumber(obj, EXP_INDEX, layer->ix);
+    _setNumber(obj, "propertyIndex", (float)layer->ix);
+    _setNumber(obj, "inPoint", layer->inPoint / exp->comp->frameRate);
+    _setNumber(obj, "outPoint", layer->outPoint / exp->comp->frameRate);
+    _setNumber(obj, "startTime", exp->comp->timeAtFrame(layer->startFrame));
+    _setBool(obj, "hasVideo", false);
+    _setBool(obj, "hasAudio", false);
+    _setBool(obj, "enabled", !layer->hidden);
+    _setBool(obj, "audioActive", false);
+    _setBool(obj, "hasParent", layer->parent != nullptr);
+    _setBool(obj, "active", frameNo >= layer->inPoint && frameNo < layer->outPoint);
 
+    auto descs = jerry_object();
+    if (layer->transform) {
+        auto add = [&](const char* key, LottieProperty* prop) {
+            if (prop) _addGetter(descs, key, _getter, _expcontent(exp, frameNo, ExpKind::Property, prop));
+        };
+        add("anchorPoint", &layer->transform->anchor);
+        add(EXP_POSITION, &layer->transform->position);
+        add("scale", &layer->transform->scale);
+        add("rotation", &layer->transform->rotation);
+        add("opacity", &layer->transform->opacity);
+        add("skewAngle", &layer->transform->skewAngle);
+        add("skewAxis", &layer->transform->skewAxis);
+        _addGetter(descs, "transform", _getter, _expcontent(exp, frameNo, ExpKind::TransformGetter, layer->transform));
+    }
+    if (layer->parent) {
+        auto parentData = _expcontent(exp, frameNo, ExpKind::ParentGetter, layer, root);
+        parentData->depth = uint16_t(depth);
+        _addGetter(descs, "parent", _getter, parentData);
+    }
+    _applyGetters(rt, obj, descs);
+    jerry_value_free(descs);
+
+    auto data = _expcontent(exp, frameNo, ExpKind::Layer, layer, root);
+    auto toComp = jerry_function_external(_toComp);
+    jerry_object_set_native_ptr(toComp, &freeCb, data);
+    jerry_object_set_sz(obj, "toComp", toComp);
+    jerry_value_free(toComp);
+
+    auto fromComp = jerry_function_external(_fromComp);
+    jerry_object_set_native_ptr(fromComp, &freeCb, _expcontent(exp, frameNo, ExpKind::Layer, layer, root));
+    jerry_object_set_sz(obj, "fromComp", fromComp);
+    jerry_value_free(fromComp);
+
+    jerry_object_set_sz(obj, EXP_CONTENT, obj);
+
+    auto effects = _method(_access, _expcontent(exp, frameNo, ExpKind::Effects, layer, root));
+    jerry_object_set_sz(obj, EXP_EFFECT, effects);
+    jerry_value_free(effects);
     return obj;
+}
+
+
+static jerry_value_t _buildThisProperty(LottieEvalRuntime* rt, float frameNo, LottieExpression* exp)
+{
+    auto obj = _makeAccessObject(rt, frameNo, exp, ExpKind::Property, exp ? exp->property : nullptr);
+    _buildPropertyBindings(rt, obj, frameNo, exp);
+    const char* display = nullptr;
+    const char* match = nullptr;
+    if (exp && exp->property && _propNames(exp->property->owner, exp->property, display, match)) {
+        _setString(obj, "_name", display);
+    }
+    return obj;
+}
+
+
+static jerry_value_t _pathObject(float frameNo, LottieProperty* property, LottieExpression* exp)
+{
+    auto obj = _baseValue(frameNo, property);
+    auto points = _method([](const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt) {
+        auto data = static_cast<ExpContent*>(jerry_object_get_native_ptr(info->function, &freeCb));
+        auto obj = jerry_object();
+        jerry_object_set_native_ptr(obj, &LottieExpressions::pathTag, data->property);
+        return obj;
+    }, _expcontent(exp, frameNo, ExpKind::Property, property));
+    jerry_object_set_sz(obj, "points", points);
+    jerry_value_free(points);
+
+    auto pointOnPath = _method([](const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt) {
+        auto data = static_cast<ExpContent*>(jerry_object_get_native_ptr(info->function, &freeCb));
+        auto pathset = static_cast<LottiePathSet*>(data->property);
+        auto progress = argsCnt ? _number(args[0]) : 0.0f;
+        auto& out = RenderPath::scratch();
+        (*pathset)(data->frameNo, out, nullptr, nullptr);
+        return _point2d(out.point(progress));
+    }, _expcontent(exp, frameNo, ExpKind::Property, property));
+    jerry_object_set_sz(obj, "pointOnPath", pointOnPath);
+    jerry_value_free(pointOnPath);
+
+    auto tangentOnPath = _method([](const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt) {
+        auto data = static_cast<ExpContent*>(jerry_object_get_native_ptr(info->function, &freeCb));
+        auto pathset = static_cast<LottiePathSet*>(data->property);
+        auto progress = argsCnt ? _number(args[0]) : 0.0f;
+        auto& out = RenderPath::scratch();
+        (*pathset)(data->frameNo, out, nullptr, nullptr);
+        auto a = out.point(std::max(0.0f, progress - 0.001f));
+        auto b = out.point(std::min(1.0f, progress + 0.001f));
+        Point t = {b.x - a.x, b.y - a.y};
+        auto len = tvg::length(t);
+        if (len > 0.0f) {
+            t.x /= len;
+            t.y /= len;
+        }
+        return _point2d(t);
+    }, _expcontent(exp, frameNo, ExpKind::Property, property));
+    jerry_object_set_sz(obj, "tangentOnPath", tangentOnPath);
+    jerry_value_free(tangentOnPath);
+    return obj;
+}
+
+
+static jerry_value_t _toComp(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt)
+{
+    auto data = static_cast<ExpContent*>(jerry_object_get_native_ptr(info->function, &freeCb));
+    auto layer = data->layer;
+    if (!layer || !argsCnt) return jerry_undefined();
+    auto& rt = *_currentRuntime;
+    Matrix matrix;
+    // Implemented later by _layerMatrix; forward declaration below.
+    extern bool _tvgLottieLayerMatrix(LottieEvalRuntime* rt, LottieLayer* layer, float frameNo, Matrix& matrix);
+    if (!_tvgLottieLayerMatrix(&rt, layer, data->frameNo, matrix)) return jerry_undefined();
+    auto point = _point2d(args[0]);
+    auto result = _point2d(point * matrix);
+    return result;
+}
+
+
+static jerry_value_t _fromComp(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt)
+{
+    auto data = static_cast<ExpContent*>(jerry_object_get_native_ptr(info->function, &freeCb));
+    auto layer = data->layer;
+    if (!layer || !argsCnt) return jerry_undefined();
+    auto& rt = *_currentRuntime;
+    Matrix matrix, inv;
+    extern bool _tvgLottieLayerMatrix(LottieEvalRuntime* rt, LottieLayer* layer, float frameNo, Matrix& matrix);
+    if (!_tvgLottieLayerMatrix(&rt, layer, data->frameNo, matrix)) return jerry_undefined();
+    if (!tvg::inverse(&matrix, &inv)) {
+        auto call = rt.current();
+        if (call && call->fatalReason == EvalReason::None) call->fatalReason = EvalReason::InvalidMatrix;
+        TVGERR("LOTTIE", "Irreversible layer transform at layer %d", layer->ix);
+        return jerry_undefined();
+    }
+    return _point2d(_point2d(args[0]) * inv);
+}
+
+
+static jerry_value_t _layerLookup(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt)
+{
+    auto data = static_cast<ExpContent*>(jerry_object_get_native_ptr(info->function, &freeCb));
+    if (!argsCnt) return jerry_undefined();
+    auto layer = jerry_value_is_number(args[0]) ?
+                 _layerByIndex(data->root, (int)jerry_value_as_int32(args[0])) :
+                 ([&]() { auto name = _name(args[0]); auto ret = _layerByName(data->root, name); tvg::free(name); return ret; })();
+    if (!layer) {
+        if (auto call = _currentRuntime ? _currentRuntime->current() : nullptr) {
+            if (call->reason == EvalReason::None) call->reason = EvalReason::MissingMember;
+        }
+        return jerry_undefined();
+    }
+    return _buildLayerObject(_currentRuntime, data->frameNo, layer, data->root, data->exp);
+}
+
+
+static LottieEffect* _effectFind(LottieLayer* layer, const jerry_value_t& arg)
+{
+    if (!layer) return nullptr;
+    if (jerry_value_is_number(arg)) {
+        auto idx = (int16_t)jerry_value_as_int32(arg);
+        for (auto& p : layer->effects) if (p->ix == idx) return p;
+        return nullptr;
+    }
+    auto name = _name(arg);
+    LottieEffect* ret = nullptr;
+    for (auto& p : layer->effects) {
+        if (_matchName(p->name, name) || _matchName(p->matchName, name)) {
+            ret = p;
+            break;
+        }
+    }
+    tvg::free(name);
+    return ret;
+}
+
+
+static LottieProperty* _effectPropFind(LottieEffect* effect, const jerry_value_t& arg)
+{
+    if (!effect || effect->type != LottieEffect::Custom) return nullptr;
+    auto custom = static_cast<LottieFxCustom*>(effect);
+    if (jerry_value_is_number(arg)) {
+        auto index = jerry_value_as_uint32(arg);
+        for (auto& p : custom->props) if (p.index == index) return p.property;
+        return nullptr;
+    }
+    auto name = _name(arg);
+    LottieProperty* ret = nullptr;
+    for (auto& p : custom->props) {
+        if (_matchName(p.name, name) || _matchName(p.matchName, name)) {
+            ret = p.property;
+            break;
+        }
+    }
+    tvg::free(name);
+    return ret;
 }
 
 
 static jerry_value_t _effectProperty(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt)
 {
     auto data = static_cast<ExpContent*>(jerry_object_get_native_ptr(info->function, &freeCb));
-    if (!argsCnt || data->effect->type != LottieEffect::Custom) return jerry_undefined();
-    auto custom = static_cast<LottieFxCustom*>(data->effect);
-    LottieProperty* property = nullptr;
-    if (jerry_value_is_number(args[0])) {
-        auto index = jerry_value_as_uint32(args[0]);
-        for (auto& p : custom->props) {
-            if (p.index == index) {
-                property = p.property;
-                break;
+    if (!argsCnt || !data || data->kind != ExpKind::Effect) return jerry_undefined();
+    auto property = _effectPropFind(data->effect, args[0]);
+    if (!property) {
+        if (_currentRuntime) {
+            if (auto call = _currentRuntime->current()) {
+                if (call->reason == EvalReason::None) call->reason = EvalReason::MissingMember;
             }
         }
-    } else if (jerry_value_is_string(args[0])) {
-        auto name = _name(args[0]);
-        property = custom->property(name);
-        tvg::free(name);
-    }
-
-    // Never silently substitute a controller's base value for a scripted result.
-    if (!property) return jerry_undefined();
-    if (property->exp) {
-        auto exp = property->exp;
-        exp->comp->report(LottieComposition::Issue::ExpressionError, exp->layer, data->effect->ix, data->effect->rawType);
         return jerry_undefined();
     }
-    return _buildValue(data->frameNo, property);
+    return _propertyValue(_currentRuntime, data->frameNo, property, data->exp, BasePolicy::None);
 }
 
 
-static jerry_value_t _effect(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt)
+static jerry_value_t _access(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt)
 {
     auto data = static_cast<ExpContent*>(jerry_object_get_native_ptr(info->function, &freeCb));
-    auto layer = static_cast<LottieLayer*>(data->obj);
-    LottieEffect* effect = nullptr;
+    if (!data) return jerry_undefined();
+    auto rt = _currentRuntime;
+    if (!rt) return jerry_undefined();
+    auto call = rt->current();
+    auto missing = [&]() {
+        if (call && call->reason == EvalReason::None) call->reason = EvalReason::MissingMember;
+        return jerry_undefined();
+    };
 
-    if (!argsCnt) return jerry_undefined();
-    if (jerry_value_is_string(args[0])) {
-        effect = layer->effectById(_idByName(args[0]));
-    } else {
-        effect = layer->effectByIdx((int16_t)jerry_value_as_int32(args[0]));
+    if (data->kind == ExpKind::CompLayer) {
+        return _layerLookup(info, args, argsCnt);
     }
 
-    if (!effect) return jerry_undefined();
-
-    //find a effect property
-    auto obj = jerry_function_external(_effectProperty);
-    jerry_object_set_native_ptr(obj, &freeCb, _expcontent(data->exp, data->frameNo, effect));
-    return obj;
-}
-
-static void _buildLayer(jerry_value_t context, float frameNo, LottieLayer* layer, LottieRootLayer* comp, LottieExpression* exp)
-{
-    auto width = jerry_number(layer->w);
-    jerry_object_set_sz(context, EXP_WIDTH, width);
-    jerry_value_free(width);
-
-    auto height = jerry_number(layer->h);
-    jerry_object_set_sz(context, EXP_HEIGHT, height);
-    jerry_value_free(height);
-
-    auto index = jerry_number(layer->ix);
-    jerry_object_set_sz(context, EXP_INDEX, index);
-    jerry_value_free(index);
-
-    auto parent = jerry_object();
-    jerry_object_set_native_ptr(parent, nullptr, layer->parent);
-    jerry_object_set_sz(context, "parent", parent);
-    jerry_value_free(parent);
-
-    auto hasParent = jerry_boolean(layer->parent ? true : false);
-    jerry_object_set_sz(context, "hasParent", hasParent);
-    jerry_value_free(hasParent);
-
-    auto inPoint = jerry_number(layer->inPoint / exp->comp->frameRate);
-    jerry_object_set_sz(context, "inPoint", inPoint);
-    jerry_value_free(inPoint);
-
-    auto outPoint = jerry_number(layer->outPoint / exp->comp->frameRate);
-    jerry_object_set_sz(context, "outPoint", outPoint);
-    jerry_value_free(outPoint);
-
-    //TODO: Confirm exp->layer->comp->timeAtFrame() ?
-    auto startTime = jerry_number(exp->comp->timeAtFrame(layer->startFrame));
-    jerry_object_set_sz(context, "startTime", startTime);
-    jerry_value_free(startTime);
-
-    auto hasVideo = jerry_boolean(false);
-    jerry_object_set_sz(context, "hasVideo", hasVideo);
-    jerry_value_free(hasVideo);
-
-    auto hasAudio = jerry_boolean(false);
-    jerry_object_set_sz(context, "hasAudio", hasAudio);
-    jerry_value_free(hasAudio);
-
-    //active, #current in the animation range?
-
-    auto enabled = jerry_boolean(!layer->hidden);
-    jerry_object_set_sz(context, "enabled", enabled);
-    jerry_value_free(enabled);
-
-    auto audioActive = jerry_boolean(false);
-    jerry_object_set_sz(context, "audioActive", audioActive);
-    jerry_value_free(audioActive);
-
-    //sampleImage(point, radius = [.5, .5], postEffect=true, t=time)
-
-    _buildTransform(context, frameNo, layer->transform);
-
-    //audioLevels, #the value of the Audio Levels property of the layer in decibels
-
-    auto timeRemap = jerry_object();
-    jerry_object_set_native_ptr(timeRemap, nullptr, &layer->timeRemap);
-    jerry_object_set_sz(context, "timeRemap", timeRemap);
-    jerry_value_free(timeRemap);
-
-    //marker.key(index)
-    //marker.key(name)
-    //marker.nearestKey(t)
-    //marker.numKeys
-
-    //FIXME: This name conflicts with the function object in _layer(). No idea. Maybe jerryscript issue.
-#if 0
-    if (layer->name) {
-        auto name = jerry_string_sz(layer->name);
-        jerry_object_set_sz(context, EXP_NAME, name);
-        jerry_value_free(name);
+    if (!argsCnt) {
+        if (data->kind == ExpKind::Layer || data->kind == ExpKind::Group) return _buildObject(rt, data->frameNo, data->obj, data->exp);
+        return jerry_undefined();
     }
-#endif
 
-    auto toComp = jerry_function_external(_toComp);
-    jerry_object_set_sz(context, "toComp", toComp);
-    jerry_object_set_native_ptr(toComp, nullptr, layer);
-    jerry_value_free(toComp);
+    if (data->kind == ExpKind::Layer) {
+        auto layer = data->layer;
+        if (jerry_value_is_number(args[0])) {
+            auto index = jerry_value_as_int32(args[0]);
+            if (index == 2) return _buildContentsObject(rt, data->frameNo, layer, data->exp);
+            if (index == 3 && layer->transform) return _buildTransformObject(rt, data->frameNo, layer->transform, data->exp);
+            if (index == 4) return _buildEffectsObject(rt, data->frameNo, layer, data->exp);
+            return missing();
+        }
+        auto name = _name(args[0]);
+        if (_matchName(name, "ADBE Transform Group") || _matchName(name, "Transform")) {
+            tvg::free(name);
+            return layer->transform ? _buildTransformObject(rt, data->frameNo, layer->transform, data->exp) : jerry_undefined();
+        }
+        if (_matchName(name, "ADBE Root Vectors Group") || _matchName(name, "ADBE Vectors Group") || _matchName(name, "Contents")) {
+            tvg::free(name);
+            return _buildContentsObject(rt, data->frameNo, layer, data->exp);
+        }
+        if (_matchName(name, "ADBE Effect Parade") || _matchName(name, "Effects")) {
+            tvg::free(name);
+            return _buildEffectsObject(rt, data->frameNo, layer, data->exp);
+        }
+        auto obj = _contentByName(layer, name, true);
+        tvg::free(name);
+        if (!obj) return missing();
+        return _buildObject(rt, data->frameNo, obj, data->exp);
+    }
 
-    //content("name"), #look for the named property from a layer
-    auto data = _expcontent(exp, frameNo, layer, 2);
+    if (data->kind == ExpKind::Group) {
+        auto group = data->group;
+        if (jerry_value_is_number(args[0])) {
+            auto index = jerry_value_as_int32(args[0]);
+            if (index == 2) return _buildContentsObject(rt, data->frameNo, group, data->exp);
+            if (index == 3) {
+                auto transform = _groupTransform(group);
+                return transform ? _buildTransformObject(rt, data->frameNo, transform, data->exp) : jerry_undefined();
+            }
+            return missing();
+        }
+        auto name = _name(args[0]);
+        if (_objectNameMatches(group, name)) {
+            tvg::free(name);
+            return _buildGroupObject(rt, data->frameNo, group, data->exp);
+        }
+        auto transform = _matchNameObject(group, name);
+        if (transform) {
+            tvg::free(name);
+            return _buildTransformObject(rt, data->frameNo, static_cast<LottieTransform*>(transform), data->exp);
+        }
+        if (_matchName(name, "ADBE Vectors Group") || _matchName(name, "Contents") || _matchName(name, "ADBE Root Vectors Group")) {
+            tvg::free(name);
+            return _buildContentsObject(rt, data->frameNo, group, data->exp);
+        }
+        auto obj = _contentByName(group, name, true);
+        tvg::free(name);
+        if (!obj) return missing();
+        return _buildObject(rt, data->frameNo, obj, data->exp);
+    }
 
-    auto content = jerry_function_external(_content);
-    jerry_object_set_sz(context, EXP_CONTENT, content);
-    jerry_object_set_native_ptr(content, &freeCb, data);
-    jerry_value_free(content);
+    if (data->kind == ExpKind::Contents) {
+        auto group = data->group;
+        if (jerry_value_is_number(args[0])) {
+            auto obj = _contentByOrder(group, jerry_value_as_int32(args[0]));
+            if (!obj) return missing();
+            return _buildObject(rt, data->frameNo, obj, data->exp);
+        }
+        auto name = _name(args[0]);
+        auto obj = _contentByName(group, name, false);
+        if (!obj) obj = _contentByName(group, name, true);
+        tvg::free(name);
+        if (!obj) return missing();
+        return _buildObject(rt, data->frameNo, obj, data->exp);
+    }
 
-    auto effect = jerry_function_external(_effect);
-    jerry_object_set_sz(context, EXP_EFFECT, effect);
-    jerry_object_set_native_ptr(effect, &freeCb, data);
-    jerry_value_free(effect);
+    if (data->kind == ExpKind::Transform || data->kind == ExpKind::Shape) {
+        auto owner = data->obj;
+        LottieProperty* prop = nullptr;
+        if (jerry_value_is_number(args[0])) {
+            prop = owner->property((uint16_t)jerry_value_as_int32(args[0]));
+        } else {
+            auto name = _name(args[0]);
+            prop = _propertyByName(owner, name);
+            tvg::free(name);
+        }
+        if (!prop) return missing();
+        return _propertyValue(rt, data->frameNo, prop, data->exp, BasePolicy::None);
+    }
+
+    if (data->kind == ExpKind::Effects) {
+        auto effect = _effectFind(data->layer, args[0]);
+        if (!effect) return missing();
+        return _buildEffectObject(rt, data->frameNo, effect, data->exp);
+    }
+
+    if (data->kind == ExpKind::Effect) {
+        return _effectProperty(info, args, argsCnt);
+    }
+
+    return jerry_undefined();
 }
 
 
@@ -628,44 +1491,55 @@ static jerry_value_t _addsub(const jerry_value_t args[], float addsub)
     }
 }
 
+
 static jerry_value_t _muldiv(const jerry_value_t arg1, float arg2)
 {
-    //1d
-    Point v1;
-    auto n1 = _number(arg1, v1);
-    if (n1) return jerry_number(v1.x * arg2);
+    float v[3] = {};
+    int dim = 0;
+    if (!_readVector(arg1, v, dim)) return jerry_number(NAN);
+    if (dim == 1) return jerry_number(v[0] * arg2);
 
-    //2d
-    return _point2d(v1 * arg2);
+    auto obj = jerry_object();
+    for (int i = 0; i < dim; ++i) {
+        auto n = jerry_number(v[i] * arg2);
+        jerry_object_set_index(obj, i, n);
+        jerry_value_free(n);
+    }
+    return obj;
 }
 
 
 static jerry_value_t _add(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt)
 {
+    if (argsCnt < 2) return jerry_undefined();
     return _addsub(args, 1.0f);
 }
 
 
 static jerry_value_t _sub(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt)
 {
+    if (argsCnt < 2) return jerry_undefined();
     return _addsub(args, -1.0f);
 }
 
 
 static jerry_value_t _mul(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt)
 {
+    if (argsCnt < 2) return jerry_undefined();
     return _muldiv(args[0], _number(args[1]));
 }
 
 
 static jerry_value_t _div(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt)
 {
+    if (argsCnt < 2) return jerry_undefined();
     return _muldiv(args[0], 1.0f / _number(args[1]));
 }
 
 
 static jerry_value_t _mod(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt)
 {
+    if (argsCnt < 2) return jerry_undefined();
     return jerry_number(fmod(_number(args[0]), _number(args[1])));
 }
 
@@ -698,6 +1572,7 @@ static jerry_value_t _interp(float t, const jerry_value_t args[], int argsCnt)
 
 static jerry_value_t _linear(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt)
 {
+    if (argsCnt < 3) return jerry_undefined();
     auto t = _number(args[0]);
     return _interp(t, args, argsCnt);
 }
@@ -705,15 +1580,16 @@ static jerry_value_t _linear(const jerry_call_info_t* info, const jerry_value_t 
 
 static jerry_value_t _ease(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt)
 {
+    if (argsCnt < 3) return jerry_undefined();
     auto t = _number(args[0]);
     t = (t < 0.5f) ? (4 * t * t * t) : (1.0f - powf(-2.0f * t + 2.0f, 3) * 0.5f);
     return _interp(t, args, argsCnt);
 }
 
 
-
 static jerry_value_t _easeIn(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt)
 {
+    if (argsCnt < 3) return jerry_undefined();
     auto t = _number(args[0]);
     t = t * t * t;
     return _interp(t, args, argsCnt);
@@ -722,6 +1598,7 @@ static jerry_value_t _easeIn(const jerry_call_info_t* info, const jerry_value_t 
 
 static jerry_value_t _easeOut(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt)
 {
+    if (argsCnt < 3) return jerry_undefined();
     auto t = _number(args[0]);
     t = 1.0f - powf(1.0f - t, 3);
     return _interp(t, args, argsCnt);
@@ -744,18 +1621,21 @@ static jerry_value_t _clamp(const jerry_call_info_t* info, const jerry_value_t a
 
 static jerry_value_t _dot(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt)
 {
+    if (argsCnt < 2) return jerry_undefined();
     return jerry_number(tvg::dot(_point2d(args[0]), _point2d(args[1])));
 }
 
 
 static jerry_value_t _cross(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt)
 {
+    if (argsCnt < 2) return jerry_undefined();
     return jerry_number(tvg::cross(_point2d(args[0]), _point2d(args[1])));
 }
 
 
 static jerry_value_t _normalize(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt)
 {
+    if (!argsCnt) return jerry_undefined();
     auto pt = _point2d(args[0]);
     return _point2d(pt / tvg::length(pt));
 }
@@ -763,7 +1643,25 @@ static jerry_value_t _normalize(const jerry_call_info_t* info, const jerry_value
 
 static jerry_value_t _length(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt)
 {
-    return jerry_number(tvg::length(_point2d(args[0])));
+    if (!argsCnt) return jerry_number(NAN);
+    float a[3] = {}, b[3] = {};
+    int dimA = 0, dimB = 0;
+    if (!_readVector(args[0], a, dimA)) return jerry_number(NAN);
+
+    if (argsCnt == 1) {
+        double sum = 0.0;
+        for (int i = 0; i < dimA; ++i) sum += double(a[i]) * double(a[i]);
+        return jerry_number(float(sqrt(sum)));
+    }
+
+    if (!_readVector(args[1], b, dimB)) return jerry_number(NAN);
+    int dim = std::max(dimA, dimB);
+    double sum = 0.0;
+    for (int i = 0; i < dim; ++i) {
+        double diff = double(a[i]) - double(b[i]);
+        sum += diff * diff;
+    }
+    return jerry_number(float(sqrt(sum)));
 }
 
 
@@ -785,199 +1683,27 @@ static jerry_value_t _rad2deg(const jerry_call_info_t* info, const jerry_value_t
 }
 
 
-static jerry_value_t _content(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt)
+static jerry_value_t _valueAtTime(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt)
 {
     auto data = static_cast<ExpContent*>(jerry_object_get_native_ptr(info->function, &freeCb));
-    auto group = static_cast<LottieGroup*>(data->obj);
-    auto target = group->content(_idByName(args[0]));
-    if (!target) return jerry_undefined();
-
-    //find the a path property(sh) in the group layer?
-    switch (target->type) {
-        case LottieObject::Group: return _buildGroup(static_cast<LottieGroup*>(target), data->frameNo);
-        case LottieObject::Path: {
-            auto obj = jerry_object();
-            jerry_object_set_native_ptr(obj, &LottieExpressions::pathTag, &static_cast<LottiePath*>(target)->pathset);
-            jerry_object_set_sz(obj, "path", obj);
-            return obj;
-        }
-        case LottieObject::Rect: return _buildRect(static_cast<LottieRect*>(target), data->frameNo);
-        case LottieObject::Ellipse: return _buildEllipse(static_cast<LottieEllipse*>(target), data->frameNo);
-        case LottieObject::Polystar: return _buildPolystar(static_cast<LottiePolyStar*>(target), data->frameNo);
-        case LottieObject::Trimpath: return _buildTrimpath(static_cast<LottieTrimpath*>(target), data->frameNo);
-        default: break;
-    }
-    return jerry_undefined();
-}
-
-
-static jerry_value_t _points(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt)
-{
-    /* TODO: ThorVG prebuilds the path data for performance.
-       It actually need to constructs the Array<Point> for points, inTangents, outTangents and then return here... */
-    auto data = static_cast<ExpContent*>(jerry_object_get_native_ptr(info->function, &freeCb));
-
-    auto obj = jerry_object();
-    jerry_object_set_native_ptr(obj, &LottieExpressions::pathTag, data->property);
-    return obj;
-}
-
-
-static jerry_value_t _pointOnPath(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt)
-{
-    auto data = static_cast<ExpContent*>(jerry_object_get_native_ptr(info->function, &freeCb));
-    auto pathset = static_cast<LottiePathSet*>(data->property);
-    auto progress = _number(args[0]);
-    auto& out = RenderPath::scratch();
-    (*pathset)(data->frameNo, out, nullptr, nullptr);
-    return _point2d(out.point(progress));
-}
-
-static jerry_value_t _tangentOnPath(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt)
-{
-    auto data = static_cast<ExpContent*>(jerry_object_get_native_ptr(info->function, &freeCb));
-    auto pathset = static_cast<LottiePathSet*>(data->property);
-    auto progress = _number(args[0]);
-    auto& out = RenderPath::scratch();
-    (*pathset)(data->frameNo, out, nullptr, nullptr);
-
-    auto a = out.point(std::max(0.0f, progress - 0.001f));
-    auto b = out.point(std::min(1.0f, progress + 0.001f));
-    Point t = {b.x - a.x, b.y - a.y};
-    auto len = tvg::length(t);
-    if (len > 0.0f) {
-        t.x /= len;
-        t.y /= len;
-    }
-    return _point2d(t);
-}
-
-static void _buildPath(jerry_value_t context, float frameNo, LottieProperty* pathset)
-{
-    auto data = _expcontent(nullptr, frameNo, pathset, 3);
-
-    //Trick for fast building path.
-    auto points = jerry_function_external(_points);
-    jerry_object_set_native_ptr(points, &freeCb, data);
-    jerry_object_set_sz(context, "points", points);
-    jerry_value_free(points);
-
-    auto pointOnPath = jerry_function_external(_pointOnPath);
-    jerry_object_set_native_ptr(pointOnPath, &freeCb, data);
-    jerry_object_set_sz(context, "pointOnPath", pointOnPath);
-    jerry_value_free(pointOnPath);
-
-    auto tangentOnPath = jerry_function_external(_tangentOnPath);
-    jerry_object_set_native_ptr(tangentOnPath, &freeCb, data);
-    jerry_object_set_sz(context, "tangentOnPath", tangentOnPath);
-    jerry_value_free(tangentOnPath);
-
-    //inTangents
-    //outTangents
-    //isClosed
-}
-
-
-static jerry_value_t _layerChild(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt)
-{
-    auto data = static_cast<ExpContent*>(jerry_object_get_native_ptr(info->function, &freeCb));
-    jerry_value_t obj = jerry_undefined();
-
-    //find a member by index
-    if (jerry_value_is_number(args[0])) {
-        auto idx = (uint32_t)jerry_value_as_int32(args[0]) - 1;
-        auto children = static_cast<Array<LottieObject*>*>(data->data);
-        if (idx < children->count) {
-            obj = jerry_function_external(_layerChild);
-            jerry_object_set_native_ptr(obj, &freeCb, _expcontent(data->exp, data->frameNo, (*children)[idx]));
-        }
-    //find a member by name
-    } else {
-        auto name = _name(args[0]);
-        if (name) {
-            //for backward compatibility: reserved ADOBE keyword
-            if (!strcmp(name, "ADBE Root Vectors Group") || !strcmp(name, "ADBE Vectors Group")) {
-                auto group = static_cast<LottieGroup*>(data->obj);
-                if (group->type == LottieObject::Type::Group || group->type == LottieObject::Type::Layer) {
-                    obj = jerry_function_external(_layerChild);
-                    jerry_object_set_native_ptr(obj, &freeCb, _expcontent(data->exp, data->frameNo, &group->children));
-                }
-            } else if (!strcmp(name, "ADBE Vector Shape")) {
-                obj = jerry_object();
-                _buildPath(obj, data->frameNo, &static_cast<LottiePath*>(data->obj)->pathset);
-            }
-            tvg::free(name);
-        }
-    }
-    return obj;
-}
-
-
-static jerry_value_t _layer(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt)
-{
-    auto data = static_cast<ExpContent*>(jerry_object_get_native_ptr(info->function, &freeCb));
-    auto comp = static_cast<LottieRootLayer*>(data->obj);
-
-    //either index or name
-    auto layer = jerry_value_is_number(args[0]) ? comp->layerByIdx((uint16_t)jerry_value_as_int32(args[0])) : comp->layerById(_idByName(args[0]));
-    if (!layer) return jerry_undefined();
-
-    auto obj = jerry_function_external(_layerChild);
-    jerry_object_set_native_ptr(obj, &freeCb, _expcontent(data->exp, data->frameNo, layer));
-    _buildLayer(obj, data->frameNo, layer, comp, data->exp);
-
-    return obj;
+    auto exp = data->exp;
+    auto time = argsCnt ? _number(args[0]) : 0.0f;
+    auto frameNo = exp->comp->frameAtTime(time);
+    return _baseValue(frameNo, exp->property);
 }
 
 
 static jerry_value_t _nearestKey(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt)
 {
-    auto exp = static_cast<LottieExpression*>(jerry_object_get_native_ptr(info->function, nullptr));
-    auto time = _number(args[0]);
+    auto exp = static_cast<ExpContent*>(jerry_object_get_native_ptr(info->function, &freeCb))->exp;
+    auto time = argsCnt ? _number(args[0]) : 0.0f;
     auto frameNo = exp->comp->frameAtTime(time);
     auto index = jerry_number((float)exp->property->nearest(frameNo));
-
     auto obj = jerry_object();
     jerry_object_set_sz(obj, EXP_INDEX, index);
+    jerry_object_set_sz(obj, EXP_VALUE, index);
     jerry_value_free(index);
-
     return obj;
-}
-
-
-static jerry_value_t _property(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt)
-{
-    auto data = static_cast<ExpContent*>(jerry_object_get_native_ptr(info->function, &freeCb));
-    auto property = data->obj->property(jerry_value_as_int32(args[0]));
-    if (!property) return jerry_undefined();
-    return _buildValue(data->frameNo, property);
-}
-
-
-static jerry_value_t _propertyGroup(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt)
-{
-    auto data = static_cast<ExpContent*>(jerry_object_get_native_ptr(info->function, &freeCb));
-    auto level = jerry_value_as_int32(args[0]);
-
-    //intermediate group
-    if (level == 1) {
-        auto group = jerry_function_external(_property);
-        jerry_object_set_native_ptr(group, &freeCb, _expcontent(data));
-        return group;
-    }
-
-    TVGLOG("LOTTIE", "propertyGroup(%d)?", level);
-
-    return jerry_undefined();
-}
-
-
-static jerry_value_t _valueAtTime(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt)
-{
-    auto exp = static_cast<LottieExpression*>(jerry_object_get_native_ptr(info->function, nullptr));
-    auto time = _number(args[0]);
-    auto frameNo = exp->comp->frameAtTime(time);
-    return _buildValue(frameNo, exp->property);
 }
 
 
@@ -989,8 +1715,8 @@ static jerry_value_t _velocity(Point& prv, Point& cur, float elapsed)
 
 static jerry_value_t _velocityAtTime(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt)
 {
-    auto exp = static_cast<LottieExpression*>(jerry_object_get_native_ptr(info->function, nullptr));
-    auto key = exp->property->nearest(exp->comp->frameAtTime(_number(args[0])));
+    auto exp = static_cast<ExpContent*>(jerry_object_get_native_ptr(info->function, &freeCb))->exp;
+    auto key = exp->property->nearest(exp->comp->frameAtTime(argsCnt ? _number(args[0]) : 0.0f));
     auto pframe = exp->property->frameNo(key - 1);
     auto cframe = exp->property->frameNo(key);
     auto elapsed = (cframe - pframe) / (exp->comp->frameRate);
@@ -1020,8 +1746,8 @@ static jerry_value_t _velocityAtTime(const jerry_call_info_t* info, const jerry_
 
 static jerry_value_t _speedAtTime(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt)
 {
-    auto exp = static_cast<LottieExpression*>(jerry_object_get_native_ptr(info->function, nullptr));
-    auto key = exp->property->nearest(exp->comp->frameAtTime(_number(args[0])));
+    auto exp = static_cast<ExpContent*>(jerry_object_get_native_ptr(info->function, &freeCb))->exp;
+    auto key = exp->property->nearest(exp->comp->frameAtTime(argsCnt ? _number(args[0]) : 0.0f));
     auto pframe = exp->property->frameNo(key - 1);
     auto cframe = exp->property->frameNo(key);
 
@@ -1133,7 +1859,7 @@ static jerry_value_t _temporalWiggle(const jerry_call_info_t* info, const jerry_
         amp *= ampm;
     }
 
-    return _buildValue(data->exp->comp->frameAtTime(wiggleTime), data->exp->property);
+    return _baseValue(data->exp->comp->frameAtTime(wiggleTime), data->exp->property);
 }
 
 
@@ -1166,7 +1892,7 @@ static jerry_value_t _loopOut(const jerry_call_info_t* info, const jerry_value_t
     if (mode == LottieProperty::Loop::InOffset || mode == LottieProperty::Loop::OutOffset ||
         mode == LottieProperty::Loop::InContinue || mode == LottieProperty::Loop::OutContinue) return jerry_undefined();
     auto key = (argsCnt > 1) ? jerry_value_as_int32(args[1]) : 0;
-    return _buildValue(data->exp->property->loop(data->frameNo, key, mode, FLT_MAX), data->exp->property);
+    return _baseValue(data->exp->property->loop(data->frameNo, key, mode, FLT_MAX), data->exp->property);
 }
 
 
@@ -1175,7 +1901,7 @@ static jerry_value_t _loopOutDuration(const jerry_call_info_t* info, const jerry
     auto data = static_cast<ExpContent*>(jerry_object_get_native_ptr(info->function, &freeCb));
     auto mode = static_cast<LottieProperty::Loop>((int) _loopCommon(args, argsCnt) + LOOP_OUT_OFFSET);
     auto out = (argsCnt > 1) ? data->exp->comp->frameAtTime(_number(args[1])) : FLT_MAX;
-    return _buildValue(data->exp->property->loop(data->frameNo, 0, mode, out), data->exp->property);
+    return _baseValue(data->exp->property->loop(data->frameNo, 0, mode, out), data->exp->property);
 }
 
 
@@ -1186,7 +1912,7 @@ static jerry_value_t _loopIn(const jerry_call_info_t* info, const jerry_value_t 
     if (mode == LottieProperty::Loop::InOffset || mode == LottieProperty::Loop::OutOffset ||
         mode == LottieProperty::Loop::InContinue || mode == LottieProperty::Loop::OutContinue) return jerry_undefined();
     auto key = (argsCnt > 1) ? jerry_value_as_int32(args[1]) : 0;
-    return _buildValue(data->exp->property->loop(data->frameNo, key, mode, FLT_MAX), data->exp->property);
+    return _baseValue(data->exp->property->loop(data->frameNo, key, mode, FLT_MAX), data->exp->property);
 }
 
 
@@ -1195,24 +1921,26 @@ static jerry_value_t _loopInDuration(const jerry_call_info_t* info, const jerry_
     auto data = static_cast<ExpContent*>(jerry_object_get_native_ptr(info->function, &freeCb));
     auto mode = _loopCommon(args, argsCnt);
     auto in = (argsCnt > 1) ? data->exp->comp->frameAtTime(_number(args[1])) : FLT_MAX;
-    return _buildValue(data->exp->property->loop(data->frameNo, 0, mode, in), data->exp->property);
+    return _baseValue(data->exp->property->loop(data->frameNo, 0, mode, in), data->exp->property);
 }
 
 
 static jerry_value_t _key(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt)
 {
-    auto exp = static_cast<LottieExpression*>(jerry_object_get_native_ptr(info->function, nullptr));
-    auto frameNo = exp->property->frameNo(jerry_value_as_int32(args[0]));
+    auto exp = static_cast<ExpContent*>(jerry_object_get_native_ptr(info->function, &freeCb))->exp;
+    auto key = argsCnt ? jerry_value_as_int32(args[0]) : 0;
+    auto frameNo = exp->property->frameNo(key);
     auto time = jerry_number(exp->comp->timeAtFrame(frameNo));
-    auto value = _buildValue(frameNo, exp->property);
+    auto value = _baseValue(frameNo, exp->property);
 
     auto obj = jerry_object();
     jerry_object_set_sz(obj, EXP_TIME, time);
-    jerry_object_set_sz(obj, EXP_INDEX, args[0]);
+    auto index = jerry_number((float)key);
+    jerry_object_set_sz(obj, EXP_INDEX, index);
     jerry_object_set_sz(obj, EXP_VALUE, value);
 
     //direct access, key[0], key[1]
-    if (exp->property->type == LottieProperty::Type::Float) {
+    if (exp->property->type == LottieProperty::Type::Float || exp->property->type == LottieProperty::Type::Integer) {
         jerry_object_set_index(obj, 0, value);
     } else if (exp->property->type == LottieProperty::Type::Scalar || exp->property->type == LottieProperty::Type::Vector) {
         auto v0 = jerry_object_get_index(value, 0);
@@ -1224,92 +1952,481 @@ static jerry_value_t _key(const jerry_call_info_t* info, const jerry_value_t arg
     }
 
     jerry_value_free(time);
+    jerry_value_free(index);
     jerry_value_free(value);
-
     return obj;
 }
 
 
-static void _buildProperty(float frameNo, jerry_value_t context, LottieExpression* exp)
-{
-    auto value = _buildValue(frameNo, exp->property);
-    jerry_object_set_sz(context, EXP_VALUE, value);
-    jerry_value_free(value);
-
-    auto setFunction = [&context, exp](jerry_external_handler_t handler, const char* key) {
-        auto obj = jerry_function_external(handler);
-        jerry_object_set_sz(context, key, obj);
-        jerry_object_set_native_ptr(obj, nullptr, exp);
-        jerry_value_free(obj);
-    };
-
-    //set a float Value
-    auto setValue = [&context](const char* key, float val) {
-        auto obj = jerry_number(val);
-        jerry_object_set_sz(context, key, obj);
-        jerry_value_free(obj);
-    };
-
-    //register a new native function with shared data
-    auto addFunction = [&context](jerry_external_handler_t handler, const char* key, ExpContent* data) {
-        auto obj = jerry_function_external(handler);
-        jerry_object_set_sz(context, key, obj);
-        jerry_object_set_native_ptr(obj, &freeCb, data);
-        jerry_value_free(obj);
-    };
-
-    setFunction(_valueAtTime,    "valueAtTime");
-    setFunction(_velocityAtTime, "velocityAtTime");
-    setFunction(_speedAtTime,    "speedAtTime");
-    setFunction(_key,            "key");
-    //key(markerName)
-    setFunction(_nearestKey,     "nearestKey");
-
-    setValue("velocity", 0.0f);
-    setValue("speed", 0.0f);
-    setValue("propertyIndex", static_cast<float>(exp->property->ix));
-    setValue("numKeys", static_cast<float>(exp->property->frameCnt()));
-
-    {
-        auto data =  _expcontent(exp, frameNo, exp->object, 7);
-        addFunction(_wiggle,          "wiggle",          data);
-        addFunction(_temporalWiggle,  "temporalWiggle",  data);
-        addFunction(_propertyGroup,   "propertyGroup",   data);
-        addFunction(_loopIn,          "loopIn",          data);
-        addFunction(_loopOut,         "loopOut",         data);
-        addFunction(_loopInDuration,  "loopInDuration",  data);
-        addFunction(_loopOutDuration, "loopOutDuration", data);
-    }
-
-    //smooth(width=.2, samples=5, t=time)
-
-    //name
-
-    {
-        auto data =  _expcontent(exp, frameNo, exp->layer, 2);
-        //content("name"), #look for the named property from a layer
-        addFunction(_content, EXP_CONTENT, data);
-        addFunction(_effect, EXP_EFFECT, data);
-    }
-
-    //expansions per types
-    if (exp->property->type == LottieProperty::Type::PathSet) _buildPath(context, frameNo, exp->property);
-}
-
-
-static jerry_value_t _comp(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt)
+static jerry_value_t _propertyGroup(const jerry_call_info_t* info, const jerry_value_t args[], const jerry_length_t argsCnt)
 {
     auto data = static_cast<ExpContent*>(jerry_object_get_native_ptr(info->function, &freeCb));
-    auto comp = static_cast<LottieLayer*>(data->obj);
-    auto layer = comp->layerById(_idByName(args[0]));
+    auto exp = data->exp;
+    if (!exp || !exp->property || argsCnt < 1) return jerry_undefined();
+    auto level = jerry_value_as_int32(args[0]);
+    if (level <= 0) return jerry_undefined();
 
-    if (!layer) return jerry_undefined();
+    LottieObject* current = exp->property->owner;
+    for (int i = 1; i <= level; ++i) {
+        if (!current) return jerry_undefined();
+        if (i == level) break;
+        if (current->type == LottieObject::Transform) {
+            auto transform = static_cast<LottieTransform*>(current);
+            current = transform->container;
+        } else {
+            current = current->container;
+        }
+    }
+    if (!current) return jerry_undefined();
 
-    auto obj = jerry_object();
-    jerry_object_set_native_ptr(obj, nullptr, layer);
-    _buildLayer(obj, data->frameNo, layer, comp, data->exp);
+    if (current->type == LottieObject::Transform) {
+        return _buildTransformObject(_currentRuntime, data->frameNo, static_cast<LottieTransform*>(current), exp);
+    }
+    if (current->type == LottieObject::Group) {
+        return _buildGroupObject(_currentRuntime, data->frameNo, static_cast<LottieGroup*>(current), exp);
+    }
+    if (current->type == LottieObject::Layer) {
+        return _buildLayerObject(_currentRuntime, data->frameNo, static_cast<LottieLayer*>(current), static_cast<LottieLayer*>(current)->precomp, exp);
+    }
+    return _buildShapeObject(_currentRuntime, data->frameNo, current, exp);
+}
 
-    return obj;
+
+static void _buildPropertyBindings(LottieEvalRuntime* rt, jerry_value_t target, float frameNo, LottieExpression* exp)
+{
+    if (!exp || !exp->property) return;
+    auto base = _baseValue(frameNo, exp->property);
+    jerry_object_set_sz(target, EXP_VALUE, base);
+    jerry_value_free(base);
+
+    auto addExpMethod = [&](const char* key, jerry_external_handler_t handler) {
+        _setMethod(target, key, handler, _expcontent(exp, frameNo, ExpKind::Property, exp->property));
+    };
+
+    addExpMethod("valueAtTime", _valueAtTime);
+    addExpMethod("velocityAtTime", _velocityAtTime);
+    addExpMethod("speedAtTime", _speedAtTime);
+    addExpMethod("key", _key);
+    addExpMethod("nearestKey", _nearestKey);
+    addExpMethod("wiggle", _wiggle);
+    addExpMethod("temporalWiggle", _temporalWiggle);
+    addExpMethod("propertyGroup", _propertyGroup);
+    addExpMethod("loopIn", _loopIn);
+    addExpMethod("loopOut", _loopOut);
+    addExpMethod("loopInDuration", _loopInDuration);
+    addExpMethod("loopOutDuration", _loopOutDuration);
+
+    _setNumber(target, "velocity", 0.0f);
+    _setNumber(target, "speed", 0.0f);
+    _setNumber(target, "propertyIndex", (float)exp->property->ix);
+    _setNumber(target, "numKeys", (float)exp->property->frameCnt());
+
+    auto content = _method(_access, _expcontent(exp, frameNo, ExpKind::Layer, exp->layer));
+    jerry_object_set_sz(target, EXP_CONTENT, content);
+    jerry_value_free(content);
+
+    auto effects = _method(_access, _expcontent(exp, frameNo, ExpKind::Effects, exp->layer));
+    jerry_object_set_sz(target, EXP_EFFECT, effects);
+    jerry_value_free(effects);
+
+    if (exp->property->type == LottieProperty::Type::PathSet) {
+        auto path = _pathObject(frameNo, exp->property, exp);
+        const char* keys[] = {"points", "pointOnPath", "tangentOnPath"};
+        for (auto key : keys) {
+            auto value = jerry_object_get_sz(path, key);
+            jerry_object_set_sz(target, key, value);
+            jerry_value_free(value);
+        }
+        jerry_value_free(path);
+    }
+}
+
+
+static void _buildCompObject(LottieEvalRuntime* rt, jerry_value_t target, float frameNo, LottieRootLayer* root, LottieExpression* exp)
+{
+    auto comp = exp->comp;
+    _setNumber(target, EXP_WIDTH, comp->w);
+    _setNumber(target, EXP_HEIGHT, comp->h);
+    _setNumber(target, "duration", comp->duration());
+    _setNumber(target, "frameDuration", 1.0f / comp->frameRate);
+    if (comp->name) _setString(target, EXP_NAME, comp->name);
+    _setNumber(target, "numLayers", (float)root->children.count);
+
+    auto layer = _method(_access, _expcontent(exp, frameNo, ExpKind::CompLayer, root, root));
+    jerry_object_set_sz(target, "layer", layer);
+    jerry_value_free(layer);
+}
+
+
+static void _snapshotGlobals(LottieEvalRuntime* rt, CallState* call)
+{
+    for (uint32_t i = 0; i < GLOBAL_KEY_COUNT; ++i) {
+        call->savedGlobals[i] = jerry_object_get_sz(rt->global, _globalKeys[i]);
+    }
+    call->savedRandom = randomState;
+}
+
+
+static void _restoreGlobals(LottieEvalRuntime* rt, CallState* call)
+{
+    for (uint32_t i = 0; i < GLOBAL_KEY_COUNT; ++i) {
+        jerry_object_set_sz(rt->global, _globalKeys[i], call->savedGlobals[i]);
+        jerry_value_free(call->savedGlobals[i]);
+        call->savedGlobals[i] = jerry_undefined();
+    }
+    randomState = call->savedRandom;
+}
+
+
+static jerry_value_t _evaluateRange(LottieEvalRuntime* rt, float frameNo, LottieExpression* exp)
+{
+    auto global = rt->global;
+    auto comp = exp->comp;
+
+    auto time = jerry_number(exp->layer->precomp == comp->root ? comp->timeAtFrame(frameNo) : frameNo / comp->frameRate);
+    jerry_object_set_sz(global, EXP_TIME, time);
+    jerry_value_free(time);
+
+    _setNumber(global, EXP_INDEX, (float)exp->layer->ix);
+    _setNumber(global, "inPoint", exp->layer->inPoint / comp->frameRate);
+    _setNumber(global, "outPoint", exp->layer->outPoint / comp->frameRate);
+    _setBool(global, "hasParent", exp->layer->parent != nullptr);
+    _setBool(global, "active", frameNo >= exp->layer->inPoint && frameNo < exp->layer->outPoint);
+    if (exp->layer->parent) {
+        auto parent = _buildLayerObject(rt, frameNo, exp->layer->parent, exp->layer->precomp, exp, 1);
+        jerry_object_set_sz(global, "parent", parent);
+        jerry_value_free(parent);
+    } else {
+        auto undef = jerry_undefined();
+        jerry_object_set_sz(global, "parent", undef);
+    }
+
+    auto compFn = _method(_access, _expcontent(exp, frameNo, ExpKind::CompLayer, comp->root, comp->root));
+    jerry_object_set_sz(global, "comp", compFn);
+    jerry_value_free(compFn);
+
+    auto thisComp = jerry_object();
+    _buildCompObject(rt, thisComp, frameNo, exp->layer->precomp, exp);
+    jerry_object_set_sz(global, "thisComp", thisComp);
+    jerry_value_free(thisComp);
+
+    auto thisLayer = _buildLayerObject(rt, frameNo, exp->layer, exp->layer->precomp, exp);
+    jerry_object_set_sz(global, "thisLayer", thisLayer);
+    jerry_value_free(thisLayer);
+
+    auto toComp = _method(_toComp, _expcontent(exp, frameNo, ExpKind::Layer, exp->layer));
+    jerry_object_set_sz(global, "toComp", toComp);
+    jerry_value_free(toComp);
+
+    auto fromComp = _method(_fromComp, _expcontent(exp, frameNo, ExpKind::Layer, exp->layer));
+    jerry_object_set_sz(global, "fromComp", fromComp);
+    jerry_value_free(fromComp);
+
+    auto thisProperty = _buildThisProperty(rt, frameNo, exp);
+    jerry_object_set_sz(global, "thisProperty", thisProperty);
+    jerry_value_free(thisProperty);
+
+    _buildPropertyBindings(rt, global, frameNo, exp);
+
+    if (exp->object && exp->object->type == LottieObject::Transform) {
+        auto transform = static_cast<LottieTransform*>(exp->object);
+        auto tf = _buildTransformObject(rt, frameNo, transform, exp, false);
+        jerry_object_set_sz(global, "transform", tf);
+        jerry_value_free(tf);
+        _populateTransformFields(rt, global, frameNo, transform, exp, BasePolicy::Self, false);
+    }
+
+    static const char prefix[] = "(function(){\nvar $bm_rt;\n";
+    static const char suffix[] = "\n;return $bm_rt;\n})()";
+    auto codeLen = strlen(exp->code);
+    auto len = sizeof(prefix) - 1 + codeLen + sizeof(suffix) - 1;
+    auto source = tvg::malloc<char>(len + 1);
+    memcpy(source, prefix, sizeof(prefix) - 1);
+    memcpy(source + sizeof(prefix) - 1, exp->code, codeLen);
+    memcpy(source + sizeof(prefix) - 1 + codeLen, suffix, sizeof(suffix) - 1);
+    source[len] = '\0';
+
+    auto eval = jerry_eval((jerry_char_t*)source, len, JERRY_PARSE_NO_OPTS);
+    tvg::free(source);
+    if (jerry_value_is_exception(eval)) {
+        if (rt->exhausted) {
+            if (auto call = rt->current()) call->fatalReason = EvalReason::BudgetExceeded;
+        } else if (comp->cancelled && comp->cancelled->load()) {
+            if (auto call = rt->current()) call->fatalReason = EvalReason::Cancelled;
+        } else if (auto call = rt->current()) {
+            call->exception = true;
+        }
+        TVGERR("LOTTIE", "Failed to dispatch the expressions!");
+        jerry_value_free(eval);
+        return jerry_undefined();
+    }
+    return eval;
+}
+
+
+LottieEvalRuntime::LottieEvalRuntime(LottieExpressions* engine, LottieComposition* comp, float frame) : engine(engine), frameComp(comp), frameNo(frame)
+{
+    jerry_init(JERRY_INIT_EMPTY);
+    jerry_register_magic_strings(_magicStrings, MAGIC_STRING_COUNT, _magicLengths);
+    global = jerry_current_realm();
+    _buildMath(global);
+    cacheHolder = jerry_object();
+    jerry_halt_handler([](void* user) -> jerry_value_t {
+        auto rt = static_cast<LottieEvalRuntime*>(user);
+        auto call = rt->current();
+        auto comp = call ? call->exp->comp : rt->frameComp;
+        if (comp && comp->cancelled && comp->cancelled->load()) {
+            return jerry_boolean(true);
+        }
+        if (!rt->remaining || !comp || !comp->remaining || jerry_heap_pressure()) {
+            rt->exhausted = true;
+            return jerry_boolean(true);
+        }
+        --rt->remaining;
+        --comp->remaining;
+        return jerry_undefined();
+    }, this, 64);
+}
+
+
+LottieEvalRuntime::~LottieEvalRuntime()
+{
+    for (auto& c : calls) delete c;
+    calls.reset();
+    active.reset();
+    cache.reset();
+    jerry_value_free(global);
+    jerry_value_free(cacheHolder);
+    jerry_cleanup();
+}
+
+
+static bool _isTransformProperty(LottieProperty* prop)
+{
+    return prop && prop->owner && prop->owner->type == LottieObject::Transform;
+}
+
+
+/************************************************************************/
+/* Layer transform evaluation for toComp()/fromComp()                   */
+/************************************************************************/
+
+static void _dimension3dValues(LottieEvalRuntime* rt, float frameNo, LottieTransform* transform, LottieExpression* exp, Matrix& m, float angle)
+{
+    auto rxValue = _propertyValue(rt, frameNo, &transform->ddd->rx, exp, BasePolicy::Any);
+    auto ryValue = _propertyValue(rt, frameNo, &transform->ddd->ry, exp, BasePolicy::Any);
+    auto rzValue = _propertyValue(rt, frameNo, &transform->rotation, exp, BasePolicy::Any);
+    auto rx = _number(rxValue);
+    auto ry = _number(ryValue);
+    auto rz = _number(rzValue);
+    jerry_value_free(rxValue);
+    jerry_value_free(ryValue);
+    jerry_value_free(rzValue);
+    auto x = deg2rad(rx);
+    auto y = deg2rad(ry);
+    auto z = deg2rad(rz) + angle;
+
+    auto sx = sinf(x), sy = sinf(y), sz = sinf(z);
+    auto cx = cosf(x), cy = cosf(y), cz = cosf(z);
+
+    auto ri00 = cy * cz;
+    auto ri01 = -cy * sz;
+    auto ri10 = sx * sy * cz + cx * sz;
+    auto ri11 = -sx * sy * sz + cx * cz;
+
+    auto orientValue = _propertyValue(rt, frameNo, &transform->ddd->orient, exp, BasePolicy::Any);
+    auto oxValue = jerry_object_get_index(orientValue, 0);
+    auto oyValue = jerry_object_get_index(orientValue, 1);
+    auto ozValue = jerry_object_get_index(orientValue, 2);
+    Point3 o = {
+      jerry_value_is_number(oxValue) ? jerry_value_as_number(oxValue) : 0.0f,
+      jerry_value_is_number(oyValue) ? jerry_value_as_number(oyValue) : 0.0f,
+      jerry_value_is_number(ozValue) ? jerry_value_as_number(ozValue) : 0.0f
+    };
+    jerry_value_free(oxValue);
+    jerry_value_free(oyValue);
+    jerry_value_free(ozValue);
+    jerry_value_free(orientValue);
+
+    if (o.x == 0.0f && o.y == 0.0f && o.z == 0.0f) {
+        m.e11 = ri00;
+        m.e12 = ri01;
+        m.e21 = ri10;
+        m.e22 = ri11;
+        return;
+    }
+
+    auto ri02 = sy;
+    auto ri12 = -sx * cy;
+
+    auto ox = deg2rad(o.x);
+    auto oy = deg2rad(o.y);
+    auto oz = deg2rad(o.z);
+
+    auto sox = sinf(ox), soy = sinf(oy), soz = sinf(oz);
+    auto cox = cosf(ox), coy = cosf(oy), coz = cosf(oz);
+
+    auto ro00 = coy * coz;
+    auto ro01 = -coy * soz;
+    auto ro10 = sox * soy * coz + cox * soz;
+    auto ro11 = -sox * soy * soz + cox * coz;
+    auto ro20 = -cox * soy * coz + sox * soz;
+    auto ro21 = cox * soy * soz + sox * coz;
+
+    m.e11 = ri00 * ro00 + ri01 * ro10 + ri02 * ro20;
+    m.e12 = ri00 * ro01 + ri01 * ro11 + ri02 * ro21;
+    m.e21 = ri10 * ro00 + ri11 * ro10 + ri12 * ro20;
+    m.e22 = ri10 * ro01 + ri11 * ro11 + ri12 * ro21;
+}
+
+
+static void _skewMatrix(Matrix* m, float angleDeg, float axisDeg)
+{
+    auto angle = -deg2rad(angleDeg);
+    auto tanVal = tanf(angle);
+
+    axisDeg = fmod(axisDeg, 180.0f);
+    if (fabsf(axisDeg) < 0.01f || fabsf(axisDeg - 180.0f) < 0.01f || fabsf(axisDeg + 180.0f) < 0.01f) {
+        float cosVal = cosf(deg2rad(axisDeg));
+        auto B = cosVal * cosVal * tanVal;
+        m->e12 += B * m->e11;
+        m->e22 += B * m->e21;
+        return;
+    } else if (fabsf(axisDeg - 90.0f) < 0.01f || fabsf(axisDeg + 90.0f) < 0.01f) {
+        float sinVal = -sinf(deg2rad(axisDeg));
+        auto C = sinVal * sinVal * tanVal;
+        m->e11 -= C * m->e12;
+        m->e21 -= C * m->e22;
+        return;
+    }
+
+    auto axis = -deg2rad(axisDeg);
+    auto cosVal = cosf(axis);
+    auto sinVal = sinf(axis);
+    auto A = sinVal * cosVal * tanVal;
+    auto B = cosVal * cosVal * tanVal;
+    auto C = sinVal * sinVal * tanVal;
+
+    auto e11 = m->e11;
+    auto e21 = m->e21;
+    m->e11 = (1.0f - A) * e11 - C * m->e12;
+    m->e12 = B * e11 + (1.0f + A) * m->e12;
+    m->e21 = (1.0f - A) * e21 - C * m->e22;
+    m->e22 = B * e21 + (1.0f + A) * m->e22;
+}
+
+
+static bool _computeTransformMatrix(LottieEvalRuntime* rt, float frameNo, LottieTransform* transform, LottieExpression* exp, bool autoOrient, Matrix& matrix)
+{
+    tvg::identity(&matrix);
+    if (!transform) return true;
+
+    // Active transform properties use their pre-expression base values to break
+    // self/parent expression cycles; other transform expressions are resolved here.
+    auto value = [&](LottieProperty* prop) { return _propertyValue(rt, frameNo, prop, exp, BasePolicy::Any); };
+    jerry_value_t posValue = jerry_undefined();
+    if (!transform->coords) posValue = value(&transform->position);
+    Point position;
+    if (transform->coords) {
+        auto x = value(&transform->coords->x);
+        auto y = value(&transform->coords->y);
+        position = {_number(x), _number(y)};
+        jerry_value_free(x);
+        jerry_value_free(y);
+    } else {
+        position = _point2d(posValue);
+        jerry_value_free(posValue);
+    }
+    translate(&matrix, position);
+
+    float angle = autoOrient ? transform->position.angle(frameNo) : 0.0f;
+    if (transform->ddd) {
+        _dimension3dValues(rt, frameNo, transform, exp, matrix, angle);
+    } else {
+        auto rotValue = value(&transform->rotation);
+        auto degree = _number(rotValue) + angle;
+        jerry_value_free(rotValue);
+        if (degree != 0.0f) {
+            auto radian = deg2rad(degree);
+            matrix.e11 = cosf(radian);
+            matrix.e12 = -sinf(radian);
+            matrix.e21 = sinf(radian);
+            matrix.e22 = cosf(radian);
+        }
+    }
+
+    auto skewValue = value(&transform->skewAngle);
+    auto skewAngle = _number(skewValue);
+    jerry_value_free(skewValue);
+    if (skewAngle != 0.0f) {
+        skewAngle = fmod(skewAngle, 180.0f);
+        if (fabsf(skewAngle - 90.0f) < 0.01f || fabsf(skewAngle + 90.0f) < 0.01f) {
+            if (auto call = rt->current()) {
+                if (call->fatalReason == EvalReason::None) call->fatalReason = EvalReason::InvalidMatrix;
+            }
+            return false;
+        }
+        auto axisValue = value(&transform->skewAxis);
+        _skewMatrix(&matrix, skewAngle, _number(axisValue));
+        jerry_value_free(axisValue);
+    }
+
+    auto scaleValue = value(&transform->scale);
+    auto scale = _point2d(scaleValue);
+    jerry_value_free(scaleValue);
+    scaleR(&matrix, scale * 0.01f);
+
+    auto anchorValue = value(&transform->anchor);
+    auto anchor = _point2d(anchorValue);
+    jerry_value_free(anchorValue);
+    translateR(&matrix, -anchor);
+
+    return true;
+}
+
+
+bool _tvgLottieLayerMatrix(LottieEvalRuntime* rt, LottieLayer* layer, float frameNo, Matrix& matrix)
+{
+    if (!layer) return false;
+    int depth = 0;
+    LottieLayer* current = layer;
+    Matrix result;
+    tvg::identity(&result);
+    // The chain is built bottom-up: identity -> own -> parent... or parent * own.
+    // Compute recursively to preserve tvg::Matrix multiplication order.
+    Matrix stackMatrix;
+    tvg::identity(&stackMatrix);
+    LottieLayer* chain[128];
+    int count = 0;
+    while (current) {
+        if (count >= 128) {
+            if (auto call = rt->current()) {
+                if (call->fatalReason == EvalReason::None) call->fatalReason = EvalReason::DependencyCycle;
+            }
+            return false;
+        }
+        for (int i = 0; i < count; ++i) {
+            if (chain[i] == current) {
+                if (auto call = rt->current()) {
+                    if (call->fatalReason == EvalReason::None) call->fatalReason = EvalReason::DependencyCycle;
+                }
+                return false;
+            }
+        }
+        chain[count++] = current;
+        current = current->parent;
+    }
+
+    for (int i = count - 1; i >= 0; --i) {
+        auto item = chain[i];
+        Matrix own;
+        if (!_computeTransformMatrix(rt, frameNo, item->transform, rt->current() ? rt->current()->exp : nullptr, item->autoOrient, own)) return false;
+        if (i == count - 1) result = own;
+        else result = result * own;
+    }
+    matrix = result;
+    (void)depth;
+    return true;
 }
 
 
@@ -1416,153 +2533,6 @@ static void _buildMath(jerry_value_t context)
     auto easeOut = jerry_function_external(_easeOut);
     jerry_object_set_sz(context, "easeOut", easeOut);
     jerry_value_free(easeOut);
-
-    //lookAt
-}
-
-
-void LottieExpressions::buildGlobal(Context& context, float frameNo, LottieExpression* exp)
-{
-    jerry_object_set_native_ptr(context.comp, &freeCb, _expcontent(exp, frameNo, exp->layer));
-
-    auto index = jerry_number(exp->layer->ix);
-    jerry_object_set_sz(context.global, EXP_INDEX, index);
-    jerry_value_free(index);
-
-    auto inPoint = jerry_number(exp->layer->inPoint / exp->comp->frameRate);
-    jerry_object_set_sz(context.global, "inPoint", inPoint);
-    jerry_value_free(inPoint);
-
-    auto outPoint = jerry_number(exp->layer->outPoint / exp->comp->frameRate);
-    jerry_object_set_sz(context.global, "outPoint", outPoint);
-    jerry_value_free(outPoint);
-}
-
-void LottieExpressions::buildComp(jerry_value_t context, float frameNo, LottieRootLayer* comp, LottieExpression* exp)
-{
-    //layer(index) / layer(name) / layer(otherLayer, reIndex)
-    auto layer = jerry_function_external(_layer);
-    jerry_object_set_sz(context, "layer", layer);
-
-    jerry_object_set_native_ptr(layer, &freeCb, _expcontent(exp, frameNo, comp));
-    jerry_value_free(layer);
-
-    auto numLayers = jerry_number((float)comp->children.count);
-    jerry_object_set_sz(context, "numLayers", numLayers);
-    jerry_value_free(numLayers);
-}
-
-
-void LottieExpressions::buildComp(Context& context, LottieComposition* comp, float frameNo, LottieExpression* exp)
-{
-    buildComp(context.comp, frameNo, comp->root, exp);
-
-    //marker
-    //marker.key(index)
-    //marker.key(name)
-    //marker.nearestKey(t)
-    //marker.numKeys
-
-    //activeCamera
-
-    auto width = jerry_number(comp->w);
-    jerry_object_set_sz(context.thisComp, EXP_WIDTH, width);
-    jerry_value_free(width);
-
-    auto height = jerry_number(comp->h);
-    jerry_object_set_sz(context.thisComp, EXP_HEIGHT, height);
-    jerry_value_free(height);
-
-    auto duration = jerry_number(comp->duration());
-    jerry_object_set_sz(context.thisComp, "duration", duration);
-    jerry_value_free(duration);
-
-    //ntscDropFrame
-    //displayStartTime
-
-    auto frameDuration = jerry_number(1.0f / comp->frameRate);
-    jerry_object_set_sz(context.thisComp, "frameDuration", frameDuration);
-    jerry_value_free(frameDuration);
-
-    //shutterAngle
-    //shutterPhase
-    //bgColor
-    //pixelAspect
-
-    if (comp->name) {
-        auto name = jerry_string_sz(comp->name);
-        jerry_object_set_sz(context.thisComp, EXP_NAME, name);
-        jerry_value_free(name);
-    }
-}
-
-
-jerry_value_t LottieExpressions::buildGlobal(Context& context)
-{
-    context.global = jerry_current_realm();
-
-    //comp(name)
-    context.comp = jerry_function_external(_comp);
-    jerry_object_set_sz(context.global, "comp", context.comp);
-
-    //footage(name)
-
-    context.thisComp = jerry_object();
-    jerry_object_set_sz(context.global, "thisComp", context.thisComp);
-
-    context.thisLayer = jerry_object();
-    jerry_object_set_sz(context.global, "thisLayer", context.thisLayer);
-
-    context.thisProperty = jerry_object();
-    jerry_object_set_sz(context.global, "thisProperty", context.thisProperty);
-
-    //fromCompToSurface
-    //createPath
-    //posterizeTime(framesPerSecond)
-    //value
-
-    return context.global;
-}
-
-jerry_value_t LottieExpressions::evaluate(Context& context, float frameNo, LottieExpression* exp)
-{
-    auto time = jerry_number(exp->layer->precomp == exp->comp->root ? exp->comp->timeAtFrame(frameNo) : frameNo / exp->comp->frameRate);
-    jerry_object_set_sz(context.global, EXP_TIME, time);
-    jerry_value_free(time);
-    buildGlobal(context, frameNo, exp);
-
-    //main composition
-    buildComp(context, exp->comp, frameNo, exp);
-
-    //this composition
-    buildComp(context.thisComp, frameNo, exp->layer->precomp, exp);
-
-    //update global context values
-    _buildProperty(frameNo, context.global, exp);
-
-    //this layer
-    jerry_object_set_native_ptr(context.thisLayer, nullptr, exp->layer);
-    _buildLayer(context.thisLayer, frameNo, exp->layer, exp->comp->root, exp);
-
-    //this property
-    jerry_object_set_native_ptr(context.thisProperty, nullptr, exp->property);
-    _buildProperty(frameNo, context.thisProperty, exp);
-
-    //expansions per object type
-    if (exp->object && exp->object->type == LottieObject::Transform) _buildTransform(context.global, frameNo, static_cast<LottieTransform*>(exp->object));
-
-    //evaluate the code
-    auto eval = jerry_eval((jerry_char_t *) exp->code, strlen(exp->code), JERRY_PARSE_NO_OPTS);
-
-    if (jerry_value_is_exception(eval)) {
-        TVGERR("LOTTIE", "Failed to dispatch the expressions!");
-        jerry_value_free(eval);
-        return jerry_undefined();
-    }
-
-    jerry_value_free(eval);
-
-    return jerry_object_get_sz(context.global, "$bm_rt");
 }
 
 
@@ -1594,75 +2564,168 @@ void LottieExpressions::retrieve(LottieExpressions* instance)
 const jerry_object_native_info_t LottieExpressions::pathTag{};
 
 
-// Keep JS globals and every native reference strictly within a single evaluation.
 LottieExpressions::Evaluation::Evaluation(LottieExpressions& engine, float frameNo, LottieExpression* exp) : exp(exp)
 {
-    jerry_init(JERRY_INIT_EMPTY);
-    jerry_register_magic_strings(_magicStrings, MAGIC_STRING_COUNT, _magicLengths);
-    _buildMath(engine.buildGlobal(context));
+    auto rt = _currentRuntime;
+    if (!rt) {
+        rt = new LottieEvalRuntime(&engine, exp->comp, frameNo);
+        _currentRuntime = rt;
+        owner = true;
+    }
+    runtime = rt;
+
+    if (rt->calls.empty()) {
+        rt->remaining = 4096;
+        rt->exhausted = false;
+    }
+
+    auto call = new CallState;
+    call->exp = exp;
+    call->frameNo = frameNo;
+    call->ctxHash = _contextHash(rt, exp, frameNo);
+    _snapshotGlobals(rt, call);
+    rt->calls.push(call);
+    state = call;
+
+    if (_isActive(rt, exp->comp, exp->property, frameNo)) {
+        call->fatalReason = EvalReason::DependencyCycle;
+        value = jerry_undefined();
+        return;
+    }
+
+    uint32_t slot = 0;
+    if (_cacheFind(rt, exp->comp, exp->property, frameNo, call->ctxHash, slot)) {
+        value = jerry_object_get_index(rt->cacheHolder, slot);
+        call->fromCache = true;
+        return;
+    }
+
+    rt->active.push({exp->comp, exp->property, frameNo});
+    call->active = true;
     randomState = djb2Encode(exp->code) ^ uint32_t(exp->layer->ix) ^ exp->property->ix;
     uint32_t bits;
     memcpy(&bits, &frameNo, sizeof(bits));
     randomState ^= bits;
-    jerry_halt_handler(halt, this, 64);
-    value = jerry_undefined();
-    if (jerry_value_is_undefined(halt(this))) value = engine.evaluate(context, frameNo, exp);
-}
 
+    value = _evaluateRange(rt, frameNo, exp);
 
-jerry_value_t LottieExpressions::Evaluation::halt(void* user)
-{
-    auto eval = static_cast<Evaluation*>(user);
-    auto comp = eval->exp->comp;
-    if (comp->cancelled && comp->cancelled->load()) return jerry_boolean(true);
-    // Leave headroom for cleanup. A single large allocation can still reach
-    // Jerry's fatal OOM path between polls, so host isolation remains necessary.
-    if (!eval->remaining || !comp->remaining || jerry_heap_pressure()) {
-        eval->exhausted = true;
-        return jerry_boolean(true);
-    }
-    --eval->remaining;
-    --comp->remaining;
-    return jerry_undefined();
+    rt->active.pop();
+    call->active = false;
 }
 
 
 bool LottieExpressions::Evaluation::numbers(float* out, unsigned min, unsigned max)
 {
+    auto call = static_cast<CallState*>(state);
+    auto mismatch = [&]() {
+        if (call && call->reason == EvalReason::None && !call->exception && call->fatalReason == EvalReason::None) {
+            call->reason = EvalReason::TypeMismatch;
+        }
+        return false;
+    };
+
     if (min == 1 && jerry_value_is_number(value)) {
         out[0] = jerry_value_as_number(value);
-        return std::isfinite(out[0]);
+        return std::isfinite(out[0]) ? true : mismatch();
     }
-    if (!jerry_value_is_object(value)) return false;
+    if (!jerry_value_is_object(value)) return mismatch();
     for (unsigned i = 0; i <= max; ++i) {
         auto item = jerry_object_get_index(value, i);
         auto end = jerry_value_is_undefined(item);
         auto number = jerry_value_is_number(item);
         if (number && i < max) out[i] = jerry_value_as_number(item);
         jerry_value_free(item);
-        if (end) return i >= min;
-        if (!number || i == max || !std::isfinite(out[i])) return false;
+        if (end) return i >= min ? true : mismatch();
+        if (!number || i == max || !std::isfinite(out[i])) return mismatch();
     }
-    return false;
+    return mismatch();
+}
+
+
+bool LottieExpressions::Evaluation::accept()
+{
+    auto rt = runtime;
+    auto call = static_cast<CallState*>(state);
+    if (call && call->fatalReason != EvalReason::None) return false;
+    valid = true;
+    if (rt && call && call->cacheable && exp && exp->property && !call->fromCache && !call->exception &&
+        call->fatalReason == EvalReason::None) {
+        if (rt->nextSlot < 65536) {
+            jerry_object_set_index(rt->cacheHolder, rt->nextSlot, value);
+            rt->cache.push({exp->comp, exp->property, call->frameNo, call->ctxHash, rt->nextSlot});
+            ++rt->nextSlot;
+        }
+    }
+    return true;
+}
+
+
+jerry_value_t LottieExpressions::Evaluation::take()
+{
+    auto ret = value;
+    value = jerry_undefined();
+    return ret;
 }
 
 
 LottieExpressions::Evaluation::~Evaluation()
 {
+    auto rt = runtime;
+    auto call = static_cast<CallState*>(state);
     if (!valid) {
         using Issue = LottieComposition::Issue;
-        auto comp = exp->comp;
-        auto issue = comp->cancelled && comp->cancelled->load() ? Issue::Cancelled :
-                     exhausted ? Issue::BudgetExceeded : Issue::ExpressionError;
-        comp->report(issue, exp->layer, exp->property->ix, static_cast<int>(exp->property->type));
+        auto comp = exp ? exp->comp : (rt ? rt->frameComp : nullptr);
+        Issue issue = Issue::ExpressionError;
+        if (comp && comp->cancelled && comp->cancelled->load()) issue = Issue::Cancelled;
+        else if ((rt && rt->exhausted) || (call && call->fatalReason == EvalReason::BudgetExceeded)) issue = Issue::BudgetExceeded;
+        else if (call) {
+            auto reason = call->fatalReason != EvalReason::None ? call->fatalReason : call->reason;
+            switch (reason) {
+                case EvalReason::MissingMember: issue = Issue::MissingMember; break;
+                case EvalReason::TypeMismatch: issue = Issue::TypeMismatch; break;
+                case EvalReason::DependencyCycle: issue = Issue::DependencyCycle; break;
+                case EvalReason::BudgetExceeded: issue = Issue::BudgetExceeded; break;
+                case EvalReason::Cancelled: issue = Issue::Cancelled; break;
+                default: issue = Issue::ExpressionError; break;
+            }
+        }
+        if (comp && exp && exp->layer && exp->property) {
+            comp->report(issue, exp->layer, exp->property->ix, static_cast<int>(exp->property->type));
+        }
     }
-    jerry_value_free(value);
-    jerry_value_free(context.thisProperty);
-    jerry_value_free(context.thisLayer);
-    jerry_value_free(context.thisComp);
-    jerry_value_free(context.comp);
-    jerry_value_free(context.global);
-    jerry_cleanup();
+    if (rt && call) {
+        _restoreGlobals(rt, call);
+        rt->calls.pop();
+        delete call;
+    }
+    if (!jerry_value_is_undefined(value)) jerry_value_free(value);
+    if (owner) {
+        _currentRuntime = nullptr;
+        delete rt;
+    }
+}
+
+
+LottieExpressions::Frame::Frame(LottieExpressions* engine, LottieComposition* comp, float frameNo)
+{
+    this->engine = engine;
+    if (!engine) return;
+    if (_currentRuntime) {
+        runtime = _currentRuntime;
+        return;
+    }
+    runtime = new LottieEvalRuntime(engine, comp, frameNo);
+    _currentRuntime = runtime;
+}
+
+
+LottieExpressions::Frame::~Frame()
+{
+    if (!engine || !runtime) return;
+    if (_currentRuntime == runtime) {
+        _currentRuntime = nullptr;
+        delete runtime;
+    }
 }
 
 

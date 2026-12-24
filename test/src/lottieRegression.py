@@ -133,11 +133,15 @@ assert row('wiggle',2)[1]!=row('wiggle')[1] and len(row('wiggle',2))==5
 assert row('random',1)[1]!=row('random')[1] and len(row('random'))==5
 assert row('stale',1)[1]==row('ok')[1] and row('stale',2)[1]==row('plain')[1]
 assert len(row('many'))==37 and row('many')[-1].startswith('5/')
-for name in ('badpath','badresult','nan','dim','empty','recursive'):
-    issue(name,2)
+issue('badpath',2)
+for name in ('badresult','nan','dim','empty'):
+    issue(name,7)
+issue('recursive',2)
 for name in ('error','latefail','budget'):
     assert row(name)==row('ok') and row(name,2)==row('ok',2)
-    issue(name,3 if name=='budget' else 2,1)
+issue('error',2,1)
+issue('latefail',7,1)
+issue('budget',3,1)
 issue('heap',3)
 issue('box',1)
 issue('unknown',1)

@@ -538,6 +538,7 @@ void LottieGroup::prepare()
 
     ARRAY_REVERSE_FOREACH(c, children) {
         auto child = static_cast<LottieObject*>(*c);
+        if (child->hidden) continue;
 
         if (child->type == LottieObject::Type::Trimpath) trimpath = true;
 
@@ -584,12 +585,12 @@ void LottieGroup::prepare()
 
     for (uint32_t i = 0; i < children.count - 1; ) {
         auto child2 = children[i + 1];
-        if (!child2->mergeable() || child2->type == LottieObject::Transform) {
+        if (child2->hidden || !child2->mergeable() || child2->type == LottieObject::Transform) {
             i += 2;
             continue;
         }
         auto child = children[i];
-        if (!child->mergeable() || child->type == LottieObject::Transform) {
+        if (child->hidden || !child->mergeable() || child->type == LottieObject::Transform) {
             i++;
             continue;
         }
@@ -649,7 +650,6 @@ LottieLayer::~LottieLayer()
 
     delete(transform);
     delete(audioCtrl);
-    tvg::free(name);
 }
 
 void LottieLayer::invalidate()
@@ -673,13 +673,8 @@ LottieProperty* LottieLayer::property(uint16_t ix)
 
 void LottieLayer::prepare(RGB32* color)
 {
-    /* if layer is hidden, only useful data is its transform matrix.
-       so force it to be a Null Layer and release all resource. */
-    if (hidden) {
-        type = LottieLayer::Null;
-        clear();
-        return;
-    }
+    // Hidden layers still need their complete controller tree for expressions.
+    // The builder skips rendering them without discarding their contents.
 
     // prepare the viewport clipper or a solid fill in advance if it is a layer type.
     if (type == LottieLayer::Precomp || (color && type == LottieLayer::Solid)) {

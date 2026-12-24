@@ -55,7 +55,7 @@ struct TVG_API LottieAnimation final : Animation
 {
     ~LottieAnimation() override;
 
-    enum class Issue : uint8_t { ParseFailure, UnsupportedEffect, ExpressionError, BudgetExceeded, Cancelled, Truncated };
+    enum class Issue : uint8_t { ParseFailure, UnsupportedEffect, ExpressionError, BudgetExceeded, Cancelled, Truncated, MissingMember, TypeMismatch, DependencyCycle };
 
     struct Diagnostic
     {
