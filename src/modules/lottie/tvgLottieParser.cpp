@@ -1346,6 +1346,43 @@ void LottieParser::parseMasks(LottieLayer* layer)
 }
 
 
+// Look ahead without modifying the in-situ stream. Stop at the first matching
+// top-level integer or at the end of this object, including for nested effects.
+static int _objectInt(const char* afterBrace, const char* field, int fallback)
+{
+    struct Field : BaseReaderHandler<UTF8<>, Field>
+    {
+        const char* field;
+        int value;
+        unsigned depth = 0;
+        bool match = false;
+
+        bool StartObject() { ++depth; return true; }
+        bool StartArray() { ++depth; return true; }
+        bool EndObject(SizeType) { return --depth != 0; }
+        bool EndArray(SizeType) { --depth; return true; }
+        bool Key(const char* key, SizeType len, bool)
+        {
+            match = depth == 1 && strlen(field) == len && !memcmp(key, field, len);
+            return true;
+        }
+        bool Int(int n)
+        {
+            if (!match || depth != 1) return true;
+            value = n;
+            return false;
+        }
+        bool Uint(unsigned n) { return Int(static_cast<int>(n)); }
+    } handler;
+    handler.field = field;
+    handler.value = fallback;
+    StringStream input(afterBrace - 1);
+    Reader reader;
+    reader.Parse<kParseIterativeFlag | kParseStopWhenDoneFlag>(input, handler);
+    return handler.value;
+}
+
+
 bool LottieParser::parseEffect(LottieEffect* effect, void(LottieParser::*func)(LottieEffect*, int))
 {
     //custom effect expects dynamic property allocations
@@ -1353,19 +1390,25 @@ bool LottieParser::parseEffect(LottieEffect* effect, void(LottieParser::*func)(L
     enterArray();
     int idx = 0;
     while (nextArrayValue()) {
+        auto property = custom && state == kEnteringObject ?
+            static_cast<LottieFxCustom*>(effect)->property(_objectInt(getPos(), "ty", -1)) : nullptr;
+        auto slot = custom ? static_cast<int>(static_cast<LottieFxCustom*>(effect)->props.count) - 1 : idx;
+        ++idx;
+        if (property) property->index = idx;
         enterObject();
-        LottieFxCustom::Property* property = nullptr;
         while (auto key = nextObjectKey()) {
-            if (custom && KEY_AS("ty")) property = static_cast<LottieFxCustom*>(effect)->property(getInt());
-            else if (KEY_AS("v") && (!custom || property)) {
+            if (KEY_AS("v") && (!custom || property)) {
                 if (peekType() == kObjectType) {
                     enterObject();
                     while (auto key = nextObjectKey()) {
-                        if (KEY_AS("k")) (this->*func)(effect, idx++);
+                        if (KEY_AS("k")) (this->*func)(effect, slot);
+                        else if (property && KEY_AS("x") && expressions && state == kHasString)
+                            getExpression(getStringCopy(), comp, context.layer, context.layer, property->property);
                         else skip();
                     }
-                } else (this->*func)(effect, idx++);
+                } else (this->*func)(effect, slot);
             }
+            else if (property && KEY_AS("ix")) property->index = getInt();
             else if (property && KEY_AS("nm")) property->nm = djb2Encode(getString());
             else if (property && KEY_AS("mn")) property->mn = djb2Encode(getString());
             else skip();
@@ -1497,29 +1540,27 @@ void LottieParser::parseEffects(LottieLayer* layer)
 {
     enterArray();
     while (nextArrayValue()) {
-        LottieEffect* effect = nullptr;
-        auto invalid = true;
+        if (state != kEnteringObject) {
+            skip();
+            continue;
+        }
+        auto type = _objectInt(getPos(), "ty", -1);
+        auto effect = getEffect(type);
+        if (!effect) {
+            effect = new LottieEffect(LottieEffect::Unsupported);
+        }
+        effect->rawType = type;
+        effect->ix = layer->effects.count + 1;
         enterObject();
         while (auto key = nextObjectKey()) {
-            //type must be prioritized.
-            if (KEY_AS("ty"))
-            {
-                effect = getEffect(getInt());
-                if (!effect) break;
-                else invalid = false;
-            }
-            else if (effect && KEY_AS("nm")) effect->nm = djb2Encode(getString());
-            else if (effect && KEY_AS("mn")) effect->mn = djb2Encode(getString());
-            else if (effect && KEY_AS("ix")) effect->ix = getInt();
-            else if (effect && KEY_AS("en")) effect->enable = getInt();
-            else if (effect && KEY_AS("ef")) parseEffect(effect);
+            if (KEY_AS("nm")) effect->nm = djb2Encode(getString());
+            else if (KEY_AS("mn")) effect->mn = djb2Encode(getString());
+            else if (KEY_AS("ix")) effect->ix = getInt();
+            else if (KEY_AS("en")) effect->enable = state == kHasBool ? getBool() : getInt() != 0;
+            else if (KEY_AS("ef") && effect->type != LottieEffect::Unsupported) parseEffect(effect);
             else skip();
         }
-        //TODO: remove when all effects were guaranteed.
-        if (invalid) {
-            TVGLOG("LOTTIE", "Not supported Layer Effect = %d", effect ? (int)effect->type : -1);
-            while (nextObjectKey()) skip();
-        } else layer->effects.push(effect);
+        layer->effects.push(effect);
     }
 }
 
@@ -1531,7 +1572,7 @@ LottieLayer* LottieParser::parseLayer(LottieRootLayer* precomp)
     context.layer = layer;
 
     auto shapes = false;
-    auto ddd = false;
+    auto ddd = state == kEnteringObject && _objectInt(getPos(), "ddd", 0) != 0;
     RGB32 color;
 
     enterObject();
@@ -1542,7 +1583,6 @@ LottieLayer* LottieParser::parseLayer(LottieRootLayer* precomp)
             layer->name = getStringCopy();
             layer->id = djb2Encode(layer->name);
         }
-        else if (KEY_AS("ddd")) ddd = getInt();  //3d layer
         else if (KEY_AS("ind")) layer->ix = getInt();
         else if (KEY_AS("ty")) layer->type = (LottieLayer::Type) getInt();
         else if (KEY_AS("sr")) layer->timeStretch = getFloat();

@@ -104,7 +104,6 @@ struct LottieExpression
     LottieLayer* layer;
     LottieObject* object;
     LottieProperty* property;
-    bool disabled = false;
 
     LottieExpression() {}
 
@@ -115,7 +114,6 @@ struct LottieExpression
         layer = rhs->layer;
         object = rhs->object;
         property = rhs->property;
-        disabled = rhs->disabled;
     }
 
     ~LottieExpression()
@@ -155,13 +153,12 @@ struct LottieProperty
     virtual uint32_t frameCnt() = 0;
     virtual uint32_t nearest(float frameNo) = 0;
     virtual float frameNo(int32_t key) = 0;
-    virtual float loop(float frameNo, uint32_t key, Loop mode, float inout) = 0;
+    float loop(float frame, uint32_t key, Loop mode, float duration);
     bool copy(LottieProperty* rhs, bool shallow);
 
     static uint32_t bsearch(const float* firstNo, uint32_t count, uint32_t stride, float frameNo);
     static uint32_t nearest(const float* firstNo, uint32_t count, uint32_t stride, float frameNo);
     static float frameNo(const float* firstNo, uint32_t count, uint32_t stride, int32_t key);
-    static float loop(float frameNo, LottieProperty::Loop mode, float inout, float firstNo, float inNo, float outNo);
 };
 
 template<typename Frame, typename Value, LottieProperty::Type PType = LottieProperty::Type::Invalid, bool Scalar = 1>
@@ -209,12 +206,6 @@ struct LottieGenericProperty : LottieProperty
     float frameNo(int32_t key) override
     {
         return frames ? LottieProperty::frameNo(&frames->data->no, frames->count, sizeof(Frame), key) : 0.0f;
-    }
-
-    float loop(float frameNo, uint32_t key, Loop mode, float inout) override
-    {
-        if (!frames || mode == Loop::None) return frameNo;
-        return LottieProperty::loop(frameNo, mode, inout, frames->first().no, (*frames)[key].no, (*frames)[frames->count - 1 - key].no);
     }
 
     Frame& newFrame()
@@ -346,12 +337,6 @@ struct LottiePathSet : LottieProperty
         return frames ? LottieProperty::frameNo(&frames->data->no, frames->count, sizeof(*frames->data), key) : 0.0f;
     }
 
-    float loop(float frameNo, uint32_t key, Loop mode, float inout) override
-    {
-        if (!frames || mode == Loop::None) return frameNo;
-        return LottieProperty::loop(frameNo, mode, inout, frames->first().no, (*frames)[key].no, (*frames)[frames->count - 1 - key].no);
-    }
-
     LottieScalarFrame<PathSet>& nextFrame()
     {
         return (*frames)[frames->count];
@@ -402,12 +387,6 @@ struct LottieColorStop : LottieProperty
         return frames ? LottieProperty::frameNo(&frames->data->no, frames->count, sizeof(*frames->data), key) : 0.0f;
     }
 
-    float loop(float frameNo, uint32_t key, Loop mode, float inout) override
-    {
-        if (!frames || mode == Loop::None) return frameNo;
-        return LottieProperty::loop(frameNo, mode, inout, frames->first().no, (*frames)[key].no, (*frames)[frames->count - 1 - key].no);
-    }
-
     LottieScalarFrame<ColorStop>& nextFrame()
     {
         return (*frames)[frames->count];
@@ -453,12 +432,6 @@ struct LottieTextDoc : LottieProperty
         return frames ? LottieProperty::frameNo(&frames->data->no, frames->count, sizeof(*frames->data), key) : 0.0f;
     }
 
-    float loop(float frameNo, uint32_t key, Loop mode, float inout) override
-    {
-        if (!frames || mode == Loop::None) return frameNo;
-        return LottieProperty::loop(frameNo, mode, inout, frames->first().no, (*frames)[key].no, (*frames)[frames->count - 1 - key].no);
-    }
-
     LottieScalarFrame<TextDocument>& nextFrame()
     {
         return (*frames)[frames->count];
@@ -487,7 +460,6 @@ struct LottieAsset : LottieProperty, AssetSrc
     uint32_t frameCnt() override { return 0; }
     uint32_t nearest(float frameNo) override { return 0; }
     float frameNo(int32_t key) override { return 0.0f; }
-    float loop(float frameNo, TVG_UNUSED uint32_t key, TVG_UNUSED Loop mode, TVG_UNUSED float inout) override { return frameNo; }
     void copy(LottieAsset& rhs, bool shallow = true);
 };
 

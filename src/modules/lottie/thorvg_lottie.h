@@ -55,6 +55,30 @@ struct TVG_API LottieAnimation final : Animation
 {
     ~LottieAnimation() override;
 
+    enum class Issue : uint8_t { ParseFailure, UnsupportedEffect, ExpressionError, BudgetExceeded, Cancelled, Truncated };
+
+    struct Diagnostic
+    {
+        Issue code;
+        int32_t layer;        ///< Layer index, or -1.
+        int32_t index;        ///< Effect or property index.
+        int32_t type;         ///< Raw effect type or internal property type.
+        float frame;          ///< Requested frame relative to the animation.
+        uint32_t composition; ///< Composition identifier (name hash).
+    };
+
+    /** Copies one of up to 32 current diagnostics, starting at zero. Waits for
+     * pending loading/evaluation. Query before the next seek or load. Copies
+     * remain valid independently. Check load and Canvas results separately.
+     * A failed synchronous load may leave no loader and no diagnostic. */
+    bool diagnostic(uint32_t index, Diagnostic& out) noexcept;
+
+    /** Requests interruption of pending JS evaluation. May be called from
+     * another thread while the loaded picture and its loader remain alive.
+     * Do not race with load or destruction. This is not a security sandbox.
+     * Run untrusted input only in a resource-limited host process. */
+    Result cancelExpressions() noexcept;
+
     /**
     * @brief Specifies a segment by marker. 
     * 

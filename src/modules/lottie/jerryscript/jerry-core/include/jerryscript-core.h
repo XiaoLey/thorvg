@@ -22,6 +22,8 @@ JERRY_C_API_BEGIN
 
 void jerry_init (jerry_init_flag_t flags);
 void jerry_cleanup (void);
+bool jerry_heap_pressure (void);
+void jerry_halt_handler (jerry_halt_cb_t callback, void *user, uint32_t frequency);
 jerry_value_t jerry_current_realm (void);
 jerry_value_t jerry_set_realm (jerry_value_t realm);
 jerry_value_t jerry_eval (const jerry_char_t *source_p, size_t source_size, uint32_t flags);

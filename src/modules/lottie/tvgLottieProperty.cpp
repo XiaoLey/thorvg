@@ -78,30 +78,29 @@ float LottieProperty::frameNo(const float* firstNo, uint32_t count, uint32_t str
     return _at(firstNo, stride, key);
 }
 
-float LottieProperty::loop(float frameNo, LottieProperty::Loop mode, float inout, float firstNo, float inNo, float outNo)
+float LottieProperty::loop(float frame, uint32_t key, Loop mode, float duration)
 {
-    frameNo -= firstNo;
+    auto count = frameCnt();
+    if (count < 2 || mode == Loop::None) return frame;
+    auto last = count - 1;
+    auto span = key && key < last ? key : last;
+    auto before = mode == Loop::InCycle || mode == Loop::InPingPong;
+    auto start = frameNo(before ? 0 : last - span);
+    auto end = frameNo(before ? span : last);
+    if (before ? frame >= start : frame <= end) return frame;
 
-    switch (mode) {
-        case LottieProperty::Loop::InCycle:
-            return fmodf(frameNo, inout - firstNo) + inNo;
-        case LottieProperty::Loop::InPingPong: {
-            auto range = inout - inNo;
-            auto forward = (static_cast<int>(frameNo / range) % 2) == 0;
-            frameNo = fmodf(frameNo, range);
-            return (forward ? frameNo : (range - frameNo)) + inNo;
-        }
-        case LottieProperty::Loop::OutCycle:
-            return fmodf(frameNo, outNo - firstNo) + firstNo;
-        case LottieProperty::Loop::OutPingPong: {
-            auto range = outNo - firstNo;
-            auto forward = (static_cast<int>(frameNo / range) % 2) == 0;
-            frameNo = fmodf(frameNo, range);
-            return (forward ? frameNo : (range - frameNo)) + firstNo;
-        }
-        default:
-            return frameNo;
+    auto range = end - start;
+    if (duration > 0 && duration < range) {
+        if (!before) start = end - duration;
+        range = duration;
     }
+    if (range <= 0) return frame;
+    auto pingpong = mode == Loop::InPingPong || mode == Loop::OutPingPong;
+    auto period = pingpong ? range * 2 : range;
+    auto phase = fmodf(frame - start, period);
+    if (phase < 0) phase += period;
+    if (phase > range) phase = period - phase;
+    return start + phase;
 }
 
 /************************************************************************/

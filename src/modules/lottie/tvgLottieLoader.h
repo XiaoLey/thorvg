@@ -27,6 +27,7 @@
 #include "tvgInlist.h"
 #include "tvgLoader.h"
 #include "tvgTaskScheduler.h"
+#include <atomic>
 #include "tvgLottieBuilder.h"
 #include "thorvg_lottie.h"
 
@@ -53,6 +54,8 @@ struct LottieCustomSlot
 
 struct LottieLoader : AnimLoader, Task
 {
+    std::atomic<bool> cancelled{false};
+    bool diagnostic(uint32_t index, tvg::LottieAnimation::Diagnostic& out);
     LottieLoader();
     ~LottieLoader();
 

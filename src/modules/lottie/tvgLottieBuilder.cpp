@@ -1614,6 +1614,14 @@ void LottieBuilder::updateLayer(LottieComposition* comp, Scene* scene, LottieLay
 
     updateMasks(layer, frameNo);
 
+    if (!layer->hidden && layer->type != LottieLayer::Null) {
+        for (auto fx : layer->effects) {
+            if (!fx->enable) continue;
+            if (fx->type == LottieEffect::Unsupported ||
+                (fx->type == LottieEffect::Custom && static_cast<LottieFxCustom*>(fx)->unsupported(frameNo)))
+                comp->report(LottieComposition::Issue::UnsupportedEffect, layer, fx->ix, fx->rawType);
+        }
+    }
     updateEffect(layer, frameNo, comp->quality);
 
     if (scene) scene->add(layer->scene);
@@ -1777,11 +1785,12 @@ bool LottieBuilder::update(LottieComposition* comp, float frameNo)
 {
     if (comp->root->children.empty()) return false;
 
+    comp->issueCount = 0;
+    comp->requestedFrame = frameNo;
+    comp->remaining = 16384;
     comp->clamp(frameNo);
 
     if (tween.active) comp->clamp(tween.to);
-
-    if (exps && comp->expressions) exps->update(comp->timeAtFrame(frameNo));
 
     curRev = ++revCnt;
 

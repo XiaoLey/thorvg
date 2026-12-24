@@ -46,6 +46,7 @@ bool LottieLoader::prepare()
     {
         ScopedLock lock(key);
         comp = parser.comp;
+        comp->cancelled = &cancelled;
     }
     if (parser.slots) {
         auto slotcode = gen(parser.slots, true);
@@ -64,7 +65,22 @@ void LottieLoader::run(unsigned tid)
 {
     if (comp) builder.update(comp, frameNo);      // update frame
     else if (prepare()) builder.update(comp, 0);  // initial loading
+    cancelled.store(false);
     build = false;
+}
+
+
+bool LottieLoader::diagnostic(uint32_t index, tvg::LottieAnimation::Diagnostic& out)
+{
+    sync();
+    if (!comp) {
+        if (index) return false;
+        out = {tvg::LottieAnimation::Issue::ParseFailure, -1, -1, -1, frameNo, 0};
+        return true;
+    }
+    if (index >= comp->issueCount) return false;
+    out = comp->issues[index];
+    return true;
 }
 
 
@@ -365,6 +381,7 @@ bool LottieLoader::frame(float no)
 
     this->done();
 
+    cancelled.store(false);
     this->frameNo = no;
 
     builder.tween.off();

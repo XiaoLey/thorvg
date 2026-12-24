@@ -33,6 +33,21 @@ LottieAnimation::~LottieAnimation() = default;
     if (!loader) return RET_VAL
 
 
+bool LottieAnimation::diagnostic(uint32_t index, Diagnostic& out) noexcept
+{
+    FETCH_LOADER(false);
+    return loader->diagnostic(index, out);
+}
+
+
+Result LottieAnimation::cancelExpressions() noexcept
+{
+    FETCH_LOADER(Result::InsufficientCondition);
+    loader->cancelled.store(true);
+    return Result::Success;
+}
+
+
 uint32_t LottieAnimation::gen(const char* slot) noexcept
 {
     FETCH_LOADER(0);

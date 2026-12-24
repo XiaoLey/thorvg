@@ -25,6 +25,23 @@
 #include "ecma-objects.h"
 #include "jcontext.h"
 
+bool
+jerry_heap_pressure (void)
+{
+  JERRY_DEFINE_CURRENT_CONTEXT ();
+  return JERRY_CONTEXT (jmem_heap_allocated_size) >= JMEM_HEAP_SIZE * 3 / 4;
+}
+
+void
+jerry_halt_handler (jerry_halt_cb_t callback, void *user, uint32_t frequency)
+{
+  JERRY_DEFINE_CURRENT_CONTEXT ();
+  JERRY_CONTEXT (vm_exec_stop_cb) = callback;
+  JERRY_CONTEXT (vm_exec_stop_user_p) = user;
+  JERRY_CONTEXT (vm_exec_stop_frequency) = frequency;
+  JERRY_CONTEXT (vm_exec_stop_counter) = frequency;
+}
+
 /** \addtogroup jerry Jerry engine interface
  * @{
  */

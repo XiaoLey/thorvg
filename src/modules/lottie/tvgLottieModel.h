@@ -24,6 +24,8 @@
 #define _TVG_LOTTIE_MODEL_H_
 
 #include <algorithm>
+#include <atomic>
+#include "thorvg_lottie.h"
 #include "tvgCommon.h"
 #include "tvgStr.h"
 #include "tvgText.h"
@@ -89,16 +91,17 @@ struct LottieStroke
 
 struct LottieEffect
 {
-    enum Type : uint8_t {Custom = 5, Tint = 20, Fill, Stroke, Tritone, DropShadow = 25, GaussianBlur = 29};
+    enum Type : uint8_t {Unsupported = 0, Custom = 5, Tint = 20, Fill, Stroke, Tritone, DropShadow = 25, GaussianBlur = 29};
 
     LottieEffect(Type type) : type(type) {}
     virtual ~LottieEffect() {}
 
-    unsigned long nm;  //encoded by djb2
-    unsigned long mn;  //encoded by djb2
-    int16_t ix;
+    unsigned long nm = 0;
+    unsigned long mn = 0;
+    int32_t ix = -1;
+    int32_t rawType = -1;
     Type type;
-    bool enable = false;
+    bool enable = true;
 };
 
 
@@ -107,6 +110,7 @@ struct LottieFxCustom : LottieEffect
     struct Property
     {
         LottieProperty* property;
+        uint32_t index = 0;
         unsigned long nm = 0;  //encoded by djb2
         unsigned long mn = 0;  //encoded by djb2
     };
@@ -115,6 +119,20 @@ struct LottieFxCustom : LottieEffect
     Array<Property> props;
 
     LottieFxCustom() : LottieEffect(LottieEffect::Custom) {}
+
+    bool unsupported(float frame)
+    {
+        // These two visual effects also use the custom controller encoding.
+        auto blur = mn == djb2Encode("ADBE Box Blur2");
+        if (!blur && mn != djb2Encode("ADBE HUE SATURATION")) return false;
+        for (auto& p : props) {
+            if (blur ? p.index != 1 : (p.index < 3 || p.index > 6)) continue;
+            if (p.property->exp) return true;
+            if (p.property->type == LottieProperty::Type::Float && (*static_cast<LottieFloat*>(p.property))(frame) != 0) return true;
+            if (p.property->type == LottieProperty::Type::Integer && (*static_cast<LottieInteger*>(p.property))(frame) != 0) return true;
+        }
+        return false;
+    }
 
     ~LottieFxCustom()
     {
@@ -1233,6 +1251,27 @@ struct LottieSlot
 struct LottieComposition
 {
     ~LottieComposition();
+
+    using Issue = tvg::LottieAnimation::Issue;
+    tvg::LottieAnimation::Diagnostic issues[32];
+    uint32_t issueCount = 0;
+    float requestedFrame = 0;
+    std::atomic<bool>* cancelled = nullptr;
+    uint32_t remaining = 0;
+
+    void report(Issue code, LottieLayer* layer, int index, int type)
+    {
+        auto id = static_cast<uint32_t>(layer->precomp ? layer->precomp->id : 0);
+        for (uint32_t i = 0; i < issueCount; ++i) {
+            auto& d = issues[i];
+            if (d.code == code && d.layer == layer->ix && d.index == index && d.type == type && d.composition == id) return;
+        }
+        if (issueCount == 32) {
+            issues[31] = {Issue::Truncated, -1, -1, -1, requestedFrame, 0};
+            return;
+        }
+        issues[issueCount++] = {code, layer->ix, index, type, requestedFrame, id};
+    }
 
     void clear()
     {

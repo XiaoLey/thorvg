@@ -118,7 +118,7 @@
  * Default value: 0, unlimited
  */
 #ifndef JERRY_STACK_LIMIT
-#define JERRY_STACK_LIMIT (0)
+#define JERRY_STACK_LIMIT (128)
 #endif /* !defined (JERRY_STACK_LIMIT) */
 
 /**
@@ -253,7 +253,7 @@
  *  1: Enable vm exec stop callback support.
  */
 #ifndef JERRY_VM_HALT
-#define JERRY_VM_HALT 0
+#define JERRY_VM_HALT 1
 #endif /* !defined (JERRY_VM_HALT) */
 
 /**

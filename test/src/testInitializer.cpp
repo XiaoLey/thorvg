@@ -50,9 +50,10 @@ TEST_CASE("Version", "[tvgInitializer]")
     REQUIRE(strcmp(Initializer::version(nullptr, nullptr, nullptr), THORVG_VERSION_STRING) == 0);
     uint32_t major, minor, micro;
     REQUIRE(strcmp(Initializer::version(&major, &minor, &micro), THORVG_VERSION_STRING) == 0);
-    char curVersion[10];
-    snprintf(curVersion, sizeof(curVersion), "%d.%d.%d", major, minor, micro);
-    REQUIRE(strcmp(curVersion, THORVG_VERSION_STRING) == 0);
+    // The full version above includes the custom revision. The numeric API has three components.
+    REQUIRE(major == TVG_VERSION_MAJOR);
+    REQUIRE(minor == TVG_VERSION_MINOR);
+    REQUIRE(micro == TVG_VERSION_MICRO);
 }
 
 TEST_CASE("Negative termination", "[tvgInitializer]")
