@@ -29,6 +29,7 @@
 #include "tvgTaskScheduler.h"
 #include <atomic>
 #include "tvgLottieBuilder.h"
+#include "tvgLottieImage.h"
 #include "thorvg_lottie.h"
 
 struct LottieComposition;
@@ -93,6 +94,11 @@ struct LottieLoader : AnimLoader, Task
     float volume();
     Result staticColorFallback(bool enable);
     bool staticColorUsed();
+    Result imagePolicy(const tvg::LottieAnimation::ImagePolicy& value);
+    tvg::LottieAnimation::ImageIssue imageIssue() const;
+    Result imageResult() const;
+    uint32_t imageReports() const;
+    bool imageReport(uint32_t index, tvg::LottieAnimation::ImageReport& out) const;
 
 private:
     const char* content = nullptr;  // lottie file data
@@ -102,6 +108,7 @@ private:
     float frameRate = 0.0f;
 
     LottieBuilder builder;
+    LottieImageManager images;
     LottieComposition* comp = nullptr;
     Inlist<LottieCustomSlot> slots;  // user custom slot list
     uint32_t curSlot = 0;            // current applied slotcode

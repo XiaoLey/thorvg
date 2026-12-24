@@ -2422,6 +2422,16 @@ void jpgdDelete(jpeg_decoder* decoder)
     delete(decoder);
 }
 
+int jpgdBeginDecoding(jpeg_decoder* decoder)
+{
+    return decoder ? decoder->begin_decoding() : JPGD_FAILED;
+}
+
+int jpgdDecodeScanline(jpeg_decoder* decoder, unsigned char* dst)
+{
+    return decoder ? decoder->decode(dst) : JPGD_FAILED;
+}
+
 unsigned char* jpgdDecompress(jpeg_decoder* decoder)
 {
     if (!decoder || decoder->begin_decoding() != JPGD_SUCCESS) return nullptr;

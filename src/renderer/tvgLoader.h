@@ -60,9 +60,10 @@ struct PictureOps : LoaderOps
     AssetResolver* resolver;
     const char* rpath;  // decide the relative path file if the file is loaded from memory
     bool accessible;    // allow the accessor
+    const void* policy; // optional, loader-specific immutable configuration snapshot
 
-    PictureOps(Ownership owner, AssetResolver* resolver, const char* rpath, bool accessible) :
-        LoaderOps{Type::Picture, owner, !resolver}, resolver(resolver), rpath(rpath), accessible(accessible) {}
+    PictureOps(Ownership owner, AssetResolver* resolver, const char* rpath, bool accessible, const void* policy = nullptr) :
+        LoaderOps{Type::Picture, owner, !resolver}, resolver(resolver), rpath(rpath), accessible(accessible), policy(policy) {}
 };
 
 struct Loader

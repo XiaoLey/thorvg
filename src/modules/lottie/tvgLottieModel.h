@@ -1265,6 +1265,9 @@ struct LottieImage : LottieObject
 #endif
     Picture* picture = nullptr;
     LottieAsset asset;
+    uint64_t assetHash1 = 0;
+    uint64_t assetHash2 = 0;
+    bool assetHashed = false;
     bool valid = false;
     bool playing = false;
 
@@ -1304,6 +1307,8 @@ struct LottieImage : LottieObject
         LottieProperty* backup = nullptr;
         OVERRIDE(asset);
         valid = playing = false;
+        assetHashed = false;
+        assetHash1 = assetHash2 = 0;
         return backup;
     }
 

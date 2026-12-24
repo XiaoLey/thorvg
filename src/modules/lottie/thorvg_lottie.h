@@ -67,6 +67,96 @@ struct TVG_API LottieAnimation final : Animation
         uint32_t composition; ///< Composition identifier (name hash).
     };
 
+    /** Quality contract for policy driven embedded images. Preview may lower
+     *  density to satisfy a budget and reports that in ImageReport::issue.
+     *  Exact never substitutes a lower density for a successful result. */
+    enum class ImageQuality : uint8_t {Preview, Exact};
+
+    /** Per-request result. Degraded is informational; the remaining non-None
+     *  values are failures and make the frame incomplete. */
+    enum class ImageIssue : uint8_t {None, CacheHit, Degraded, Corrupt, BudgetExceeded, Cancelled, DeviceLimit, Unsupported};
+
+    /** Optional, instance-local policy for embedded Lottie images.
+     *  It must be installed before picture()->load() to affect first decode.
+     *  width/height are the final physical canvas dimensions (DPR included).
+     *  The root map is width/loaderWidth by height/loaderHeight; transform is
+     *  an additional affine transform on that physical canvas. visible is an
+     *  optional non-empty physical-pixel crop intersecting the full canvas.
+     *  Budgets are bytes. imageBudget bounds one decoded resource, totalBudget
+     *  and deviceBudget bound resident CPU and device texture bytes, and
+     *  temporaryBudget bounds one decoder's transient workspace. A zero
+     *  maxTextureSize selects 16384. Disable with a policy whose enabled is false. */
+    struct ImagePolicy
+    {
+        uint32_t width = 0;
+        uint32_t height = 0;
+        ImageQuality quality = ImageQuality::Exact;
+        uint64_t imageBudget = uint64_t(256) << 20;
+        uint64_t totalBudget = uint64_t(256) << 20;
+        uint64_t deviceBudget = uint64_t(256) << 20;
+        uint64_t temporaryBudget = uint64_t(16) << 20;
+        uint32_t maxTextureSize = 16384;
+        Matrix transform = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+        Region visible = {};
+        bool enabled = true;
+    };
+
+    /** One entry is kept for each resource/layer request touched by the most
+     *  recent update. asset is the Lottie asset identifier, layer its layer
+     *  index, and frame the requested animation frame. requestedWidth/Height
+     *  are the full ideal density grid. decodedWidth/Height are the grid
+     *  actually chosen (lower after Preview degradation). regionX/Y/Width/Height
+     *  identify the subset backed by pixels; bytes counts those pixels with
+     *  tile overlap. columns*rows gives the texture split. temporaryPeak is
+     *  the transient decoder/staging peak in bytes for a new decode, zero on
+     *  a cache hit. */
+    struct ImageReport
+    {
+        uint32_t asset = 0;
+        int32_t layer = -1;
+        float frame = 0;
+        uint32_t requestedWidth = 0;
+        uint32_t requestedHeight = 0;
+        uint32_t decodedWidth = 0;
+        uint32_t decodedHeight = 0;
+        uint32_t regionX = 0;       ///< Decoded region origin in the decoded grid.
+        uint32_t regionY = 0;
+        uint32_t regionWidth = 0;   ///< Decoded region extent (includes tile/filter overlap).
+        uint32_t regionHeight = 0;
+        uint32_t columns = 0;
+        uint32_t rows = 0;
+        uint64_t bytes = 0;
+        uint64_t temporaryPeak = 0;
+        ImageIssue issue = ImageIssue::None;
+    };
+
+    /** Installs or replaces the per-animation image policy. Parameters are
+     *  validated synchronously and invalid input leaves the previous policy
+     *  untouched. Calling it after load waits for pending work, keeps private
+     *  density variants reusable (an edge limit change clears them), and
+     *  forces the current frame to be evaluated again even when unchanged.
+     *  Static PNG (all standard color types/depths, non-interlaced) and
+     *  baseline/progressive JPEG are covered. Other embedded formats and
+     *  external resolver paths are reported as Unsupported rather than
+     *  silently materialized; legacy loading when disabled remains unchanged.
+     *  The caller sizes the animation picture to the same physical width and
+     *  height as the policy, as in this document's usage example. */
+    Result imagePolicy(const ImagePolicy& policy) noexcept;
+
+    /** Returns the number of reports from the last completed update. */
+    uint32_t imageReports() const noexcept;
+
+    /** Copies a report by index. Calls after canvas update/sync observe that
+     *  frame; pending loader work is not started by this query. */
+    bool imageReport(uint32_t index, ImageReport& out) const noexcept;
+
+    /** Summarizes the last completed update: Success when all images met the
+     *  policy; FailedAllocation for a budget/device limit, InsufficientCondition
+     *  for cancellation, NonSupport for an uncovered format, SystemError for a
+     *  corrupt image, or InsufficientCondition when no animation is loaded.
+     *  Preview degradation is informational and returns Success. */
+    Result imageResult() const noexcept;
+
     /** Copies one of up to 32 current diagnostics, starting at zero. Waits for
      * pending loading/evaluation. Query before the next seek or load. Copies
      * remain valid independently. Check load and Canvas results separately.
@@ -329,6 +419,9 @@ struct TVG_API LottieAnimation final : Animation
      * @since 0.15
      */
     static LottieAnimation* gen() noexcept;
+
+private:
+    ImagePolicy policyValue{};
 
     _TVG_PROTECTED_CTOR(LottieAnimation);
 };

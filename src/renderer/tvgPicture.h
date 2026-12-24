@@ -38,10 +38,15 @@ struct PictureImpl : Picture
     Paint* vector = nullptr;          //vector picture uses
     RenderSurface* bitmap = nullptr;  //bitmap picture uses
     AssetResolver* resolver = nullptr;
+    const void* lottiePolicy = nullptr; // borrowed from LottieAnimation until load snapshots it
     Point origin = {};
     float w = 0, h = 0;
     FilterMethod filter = FilterMethod::Bilinear;
     bool resizing = false;
+    // Lottie policy textures may have independent horizontal/vertical
+    // densities. Their logical rectangle must still map to the complete
+    // texture, including both outer edges. Other pictures keep aspect fit.
+    bool adaptive = false;
 
     PictureImpl() : impl(Paint::Impl(this))
     {
@@ -73,10 +78,17 @@ struct PictureImpl : Picture
                 return false;
             }
             //Overriding Transformation by the desired image size
-            auto sx = w / loader->w;
-            auto sy = h / loader->h;
-            auto scale = sx < sy ? sx : sy;
-            auto m = transform * Matrix{scale, 0, pivot.x, 0, scale, pivot.y, 0, 0, 1};
+            auto m = transform;
+            if (adaptive) {
+                auto sx = w / float(bitmap->w);
+                auto sy = h / float(bitmap->h);
+                m = m * Matrix{sx, 0, pivot.x, 0, sy, pivot.y, 0, 0, 1};
+            } else {
+                auto sx = w / loader->w;
+                auto sy = h / loader->h;
+                auto scale = sx < sy ? sx : sy;
+                m = m * Matrix{scale, 0, pivot.x, 0, scale, pivot.y, 0, 0, 1};
+            }
             impl.rd = renderer->prepare(bitmap, impl.rd, m, clips, opacity, filter, flag);
         } else if (vector) {
             if (resizing) {
@@ -139,7 +151,7 @@ struct PictureImpl : Picture
     {
         if (vector || bitmap) return Result::InsufficientCondition;
 
-        PictureOps ops = {Ownership::Transfer, resolver, nullptr, accessible};
+        PictureOps ops = {Ownership::Transfer, resolver, nullptr, accessible, lottiePolicy};
         auto ret = Result::InvalidArguments;
         auto loader = LoaderMgr::loader(filename, ops, ret);
         return loader ? load(loader) : ret;
@@ -150,7 +162,7 @@ struct PictureImpl : Picture
         if (!data || size <= 0) return Result::InvalidArguments;
         if (vector || bitmap) return Result::InsufficientCondition;
 
-        PictureOps ops = {owner, resolver, rpath, accessible};
+        PictureOps ops = {owner, resolver, rpath, accessible, lottiePolicy};
         auto ret = Result::InvalidArguments;
         auto loader = LoaderMgr::loader(data, size, mimeType, ops, ret);
         return loader ? load(loader) : ret;
@@ -205,6 +217,7 @@ struct PictureImpl : Picture
         dup->h = h;
         dup->filter = filter;
         dup->resizing = resizing;
+        dup->adaptive = adaptive;
 
         return picture;
     }

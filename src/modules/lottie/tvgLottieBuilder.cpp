@@ -28,6 +28,7 @@
 #include "tvgLoader.h"
 #include "tvgLottieModel.h"
 #include "tvgLottieBuilder.h"
+#include "tvgLottieImage.h"
 #include "tvgLottieExpressions.h"
 #include "tvgLottieTween.h"
 
@@ -942,12 +943,23 @@ void LottieBuilder::updatePrecomp(LottieComposition* comp, LottieLayer* precomp,
     auto restore = curRev;
     curRev = ++revCnt;
 
+    // Children render inside the precomposition's transformed scene. Its
+    // matrix is not contained in a child's cache, so retain it separately for
+    // the image demand estimate (including every nested precomposition).
+    auto restoreOuter = outerTransform;
+    auto restoreBlocked = cropBlocked;
+    outerTransform = outerTransform * precomp->cache.matrix;
+    if (!precomp->effects.empty() || !precomp->masks.empty() || precomp->matteType != MaskMethod::None ||
+        precomp->matteSrc || precomp->blendMethod != BlendMethod::Normal) cropBlocked = true;
+
     ARRAY_REVERSE_FOREACH(c, precomp->children) {
         auto child = static_cast<LottieLayer*>(*c);
         if (!child->matteSrc) updateLayer(comp, precomp->scene, child, frameNo);
     }
 
     curRev = restore;
+    outerTransform = restoreOuter;
+    cropBlocked = restoreBlocked;
 
     //clip the layer viewport
     auto clipper = precomp->statical.pooling(true);
@@ -979,6 +991,21 @@ void LottieBuilder::updateImage(LottieLayer* layer, float frameNo)
     auto image = static_cast<LottieImage*>(layer->children.first());
     if (image->type != LottieObject::Type::Image) {
         TVGERR("LOTTIE", "Expected image data.");
+        return;
+    }
+
+    if (images && images->enabled()) {
+        auto safe = !cropBlocked && layer->effects.empty() && layer->masks.empty() &&
+                    layer->matteType == MaskMethod::None && !layer->matteSrc &&
+                    layer->blendMethod == BlendMethod::Normal;
+        // A parent layer can carry spatial effects or masks independently of
+        // the precomposition chain. Unknown influence is decoded conservatively.
+        for (auto parent = layer->parent; parent && safe; parent = parent->parent) {
+            if (!parent->effects.empty() || !parent->masks.empty() || parent->matteType != MaskMethod::None ||
+                parent->blendMethod != BlendMethod::Normal) safe = false;
+        }
+        auto paint = images->acquire(image, layer->ix, outerTransform * layer->cache.matrix, safe);
+        if (paint) layer->scene->add(paint->refCnt() == 1 ? paint : paint->duplicate());
         return;
     }
 
@@ -2009,6 +2036,9 @@ bool LottieBuilder::update(LottieComposition* comp, float frameNo)
 
     LottieExpressions::Frame frame(exps, comp, frameNo);
     curRev = ++revCnt;
+    outerTransform = tvg::identity();
+    cropBlocked = false;
+    if (images && images->enabled()) images->beginFrame(comp, frameNo);
 
     //update children layers
     ARRAY_REVERSE_FOREACH(child, comp->root->children) {

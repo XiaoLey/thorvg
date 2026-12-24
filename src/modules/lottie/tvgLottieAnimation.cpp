@@ -189,6 +189,48 @@ bool LottieAnimation::staticColorUsed() const noexcept
 }
 
 
+Result LottieAnimation::imagePolicy(const ImagePolicy& value) noexcept
+{
+    auto picture = tvg::to<PictureImpl>(pImpl->picture);
+    if (picture->loader) {
+        auto loader = picture->fetch<LottieLoader>(FileType::Lot);
+        if (!loader) return Result::InsufficientCondition;
+        auto result = loader->imagePolicy(value);
+        if (result != Result::Success) return result;
+    } else {
+        // Validate before load too; an invalid update leaves the previous
+        // snapshot untouched and is reported synchronously.
+        LottieImageManager probe;
+        auto result = probe.policy(value);
+        if (result != Result::Success) return result;
+    }
+    policyValue = value;
+    picture->lottiePolicy = &policyValue;
+    return Result::Success;
+}
+
+
+uint32_t LottieAnimation::imageReports() const noexcept
+{
+    FETCH_LOADER(0);
+    return loader->imageReports();
+}
+
+
+bool LottieAnimation::imageReport(uint32_t index, ImageReport& out) const noexcept
+{
+    FETCH_LOADER(false);
+    return loader->imageReport(index, out);
+}
+
+
+Result LottieAnimation::imageResult() const noexcept
+{
+    FETCH_LOADER(Result::InsufficientCondition);
+    return loader->imageResult();
+}
+
+
 LottieAnimation* LottieAnimation::gen() noexcept
 {
     return new LottieAnimation;

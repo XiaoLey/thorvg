@@ -1914,6 +1914,585 @@ static unsigned postProcessScanlines(unsigned char* out, unsigned char* in, unsi
 }
 
 
+/*
+ * Bounded decoder for static PNG images.
+ *
+ * LodePNG's regular decoder materializes every filtered scanline and then the
+ * complete raw image. The Lottie image policy cannot use that path: its whole
+ * purpose is to avoid allocating a source-sized RGBA buffer. The inflater
+ * below writes through a 32 KiB history window and feeds complete rows to an
+ * area sampler. The state is local, so concurrent decoders share nothing.
+ */
+struct LodePNGStreamInflator
+{
+    struct Sink
+    {
+        virtual ~Sink() = default;
+        virtual bool feed(const unsigned char* bytes, size_t count) = 0;
+    };
+
+    static constexpr size_t MASK = 32767;
+    unsigned char window[MASK + 1];
+    uint64_t total = 0;
+    uint64_t emitted = 0;
+    Sink* sink;
+    unsigned error = 0;
+
+    explicit LodePNGStreamInflator(Sink* target) : sink(target) {}
+
+    bool flush(bool final = false)
+    {
+        if (error) return false;
+        auto available = static_cast<size_t>(total - emitted);
+        if (!final) {
+            if ((total & MASK) != 0) return true;
+            available = MASK + 1;
+        } else if (!available) return true;
+        auto offset = static_cast<size_t>(emitted & MASK);
+        auto first = std::min(available, MASK + 1 - offset);
+        if (!sink->feed(window + offset, first)) return false;
+        if (available > first && !sink->feed(window, available - first)) return false;
+        emitted += available;
+        return true;
+    }
+
+    void byte(unsigned value)
+    {
+        if (error) return;
+        window[static_cast<size_t>(total & MASK)] = static_cast<unsigned char>(value);
+        ++total;
+        if ((total & MASK) == 0 && !flush()) error = 1;
+    }
+
+    void external(const unsigned char* source, size_t count)
+    {
+        while (count && !error) {
+            auto room = MASK + 1 - static_cast<size_t>(total & MASK);
+            auto take = std::min(room, count);
+            lodepng_memcpy(window + static_cast<size_t>(total & MASK), source, take);
+            total += take;
+            source += take;
+            count -= take;
+            if ((total & MASK) == 0) flush();
+        }
+    }
+
+    void backward(size_t distance, size_t count)
+    {
+        while (count-- && !error) {
+            auto value = window[static_cast<size_t>((total - distance) & MASK)];
+            window[static_cast<size_t>(total & MASK)] = value;
+            ++total;
+            if ((total & MASK) == 0) flush();
+        }
+    }
+};
+
+
+static unsigned streamInflateHuffmanBlock(LodePNGStreamInflator* out, LodePNGBitReader* reader, unsigned btype)
+{
+    unsigned failure = 0;
+    HuffmanTree tree_ll, tree_d;
+    HuffmanTree_init(&tree_ll);
+    HuffmanTree_init(&tree_d);
+
+    if (btype == 1) failure = getTreeInflateFixed(&tree_ll, &tree_d);
+    else failure = getTreeInflateDynamic(&tree_ll, &tree_d, reader);
+
+    while (!failure) {
+        unsigned code_ll;
+        ensureBits25(reader, 20);
+        code_ll = huffmanDecodeSymbol(reader, &tree_ll);
+        if (code_ll <= 255) {
+            out->byte(code_ll);
+            if (out->error) { failure = out->error; break; }
+        } else if (code_ll >= FIRST_LENGTH_CODE_INDEX && code_ll <= LAST_LENGTH_CODE_INDEX) {
+            size_t length = LENGTHBASE[code_ll - FIRST_LENGTH_CODE_INDEX];
+            auto extraLength = LENGTHEXTRA[code_ll - FIRST_LENGTH_CODE_INDEX];
+            if (extraLength) length += readBits(reader, extraLength);
+
+            ensureBits32(reader, 28);
+            auto code_d = huffmanDecodeSymbol(reader, &tree_d);
+            if (code_d > 29) {
+                failure = (code_d <= 31) ? 18 : 16;
+                break;
+            }
+            size_t distance = DISTANCEBASE[code_d];
+            auto extraDistance = DISTANCEEXTRA[code_d];
+            if (extraDistance) distance += readBits(reader, extraDistance);
+            if (distance > out->total) { failure = 52; break; }
+            out->backward(distance, length);
+            if (out->error) { failure = out->error; break; }
+        } else if (code_ll == 256) {
+            break;
+        } else {
+            failure = 16;
+            break;
+        }
+        if (reader->bp > reader->bitsize) { failure = 51; break; }
+    }
+
+    HuffmanTree_cleanup(&tree_ll);
+    HuffmanTree_cleanup(&tree_d);
+    return failure;
+}
+
+
+static unsigned streamInflateNoCompression(LodePNGStreamInflator* out, LodePNGBitReader* reader, const LodePNGDecompressSettings* settings)
+{
+    auto bytepos = (reader->bp + 7u) >> 3u;
+    if (bytepos + 4 >= reader->size) return 52;
+    auto length = static_cast<unsigned>(reader->data[bytepos]) + (static_cast<unsigned>(reader->data[bytepos + 1]) << 8u);
+    bytepos += 2;
+    auto complement = static_cast<unsigned>(reader->data[bytepos]) + (static_cast<unsigned>(reader->data[bytepos + 1]) << 8u);
+    bytepos += 2;
+    if (!settings->ignore_nlen && length + complement != 65535) return 21;
+    if (bytepos + length > reader->size) return 23;
+    out->external(reader->data + bytepos, length);
+    reader->bp = (bytepos + length) << 3u;
+    return out->error;
+}
+
+
+static unsigned streamInflate(LodePNGStreamInflator* out, const unsigned char* in, size_t insize, const LodePNGDecompressSettings* settings)
+{
+    unsigned finalBlock = 0;
+    LodePNGBitReader reader;
+    auto failure = LodePNGBitReader_init(&reader, in, insize);
+    if (failure) return failure;
+    while (!finalBlock && !failure) {
+        if (!ensureBits9(&reader, 3)) return 52;
+        finalBlock = readBits(&reader, 1);
+        auto type = readBits(&reader, 2);
+        if (type == 3) return 20;
+        if (type == 0) failure = streamInflateNoCompression(out, &reader, settings);
+        else failure = streamInflateHuffmanBlock(out, &reader, type);
+    }
+    if (!failure && !out->flush(true)) failure = out->error ? out->error : 1;
+    return failure;
+}
+
+
+struct LodePNGAreaSink : LodePNGStreamInflator::Sink
+{
+    const LodePNGScaleRequest& request;
+    LodePNGScaleResult& result;
+    const LodePNGInfo& info;
+    const LodePNGColorTransform& icc;
+    unsigned width, height;
+    size_t rowBytes;
+    unsigned row = 0;
+    size_t rawPos = 0;
+    unsigned char* raw = nullptr;
+    unsigned char* previous = nullptr;
+    unsigned char* current = nullptr;
+    unsigned char* rgba = nullptr;
+    size_t* offsets = nullptr;
+    float* weights = nullptr;
+    size_t weightCount = 0;
+    float* horizontal = nullptr;
+    float* accumulator = nullptr;  // two rows: a source row touches at most two target rows
+    unsigned nextOutput = 0;
+    unsigned adlerS1 = 1, adlerS2 = 0;
+    uint64_t temporary = 0;
+    uint64_t inflateBytes = 0;
+    bool failed = false;
+
+    LodePNGAreaSink(const LodePNGScaleRequest& req, LodePNGScaleResult& res, const LodePNGInfo& png, const LodePNGColorTransform& transform)
+        : request(req), result(res), info(png), icc(transform)
+    {
+    }
+
+    ~LodePNGAreaSink()
+    {
+        release(raw, rowBytes + 1);
+        release(previous, rowBytes);
+        release(current, rowBytes);
+        release(rgba, static_cast<size_t>(width) * 4);
+        release(offsets, (static_cast<size_t>(request.width) + 1) * sizeof(size_t));
+        release(weights, weightCount * sizeof(float));
+        release(horizontal, static_cast<size_t>(request.width) * 4 * sizeof(float));
+        release(accumulator, static_cast<size_t>(request.width) * 8 * sizeof(float));
+    }
+
+    static void release(void* ptr, size_t)
+    {
+        tvg::free(ptr);
+    }
+
+    template<typename T>
+    T* allocate(T*& ptr, size_t count)
+    {
+        if (count && count > SIZE_MAX / sizeof(T)) return nullptr;
+        ptr = static_cast<T*>(tvg::malloc(count * sizeof(T)));
+        if (ptr) temporary += count * sizeof(T);
+        return ptr;
+    }
+
+    void publish()
+    {
+        if (temporary > result.temporaryPeak) result.temporaryPeak = temporary;
+        if (request.progress) request.progress(request.context, temporary);
+    }
+
+    bool prepare()
+    {
+        rowBytes = lodepng_get_raw_size_idat(width, 1, lodepng_get_bpp_lct(info.color.colortype, info.color.bitdepth)) - 1u;
+        // Count horizontal taps first so the weight allocation is exact.
+        for (unsigned jj = 0; jj < request.width; ++jj) {
+            auto j = static_cast<uint64_t>(request.x) + jj;
+            auto a = j * width;
+            auto b = (j + 1) * width;
+            auto first = a / request.fullWidth;
+            auto end = (b + request.fullWidth - 1) / request.fullWidth;
+            weightCount += static_cast<size_t>(end - first);
+            if (weightCount > SIZE_MAX / sizeof(float)) return false;
+        }
+        // Reserve the complete row workspace before touching any budgeted buffer.
+        const auto columns = static_cast<size_t>(request.width);
+        const auto needed = (rowBytes + 1) + rowBytes + rowBytes + static_cast<size_t>(width) * 4 +
+                            (columns + 1) * sizeof(size_t) + weightCount * sizeof(float) +
+                            columns * 4 * sizeof(float) + columns * 8 * sizeof(float);
+        if (temporary > request.temporaryBudget || needed > request.temporaryBudget - temporary) {
+            result.error = LodePNGScaleResult::Budget;
+            return false;
+        }
+        if (!allocate(raw, rowBytes + 1) || !allocate(previous, rowBytes) ||
+            !allocate(current, rowBytes) || !allocate(rgba, static_cast<size_t>(width) * 4) ||
+            !allocate(offsets, columns + 1) || !allocate(weights, weightCount) ||
+            !allocate(horizontal, columns * 4) || !allocate(accumulator, columns * 8)) {
+            if (!result.error) result.error = 83;
+            return false;
+        }
+        std::memset(accumulator, 0, columns * 8 * sizeof(float));
+        publish();
+
+        size_t nextOffset = 0;
+        for (unsigned jj = 0; jj < request.width; ++jj) {
+            auto j = static_cast<uint64_t>(request.x) + jj;
+            auto a = j * width;
+            auto b = (j + 1) * width;
+            auto first = a / request.fullWidth;
+            auto end = (b + request.fullWidth - 1) / request.fullWidth;
+            offsets[jj] = nextOffset;
+            auto at = nextOffset;
+            for (auto i = first; i < end; ++i) {
+                auto lo = std::max(a, i * static_cast<uint64_t>(request.fullWidth));
+                auto hi = std::min(b, (i + 1) * static_cast<uint64_t>(request.fullWidth));
+                weights[at++] = static_cast<float>(static_cast<double>(hi - lo) / width);
+            }
+            nextOffset = at;
+        }
+        offsets[request.width] = nextOffset;
+        nextOutput = request.y;
+        return true;
+    }
+
+    bool finishRow(unsigned sourceY)
+    {
+        const auto firstK = std::max<uint64_t>(request.y, (static_cast<uint64_t>(sourceY) * request.fullHeight) / height);
+        const auto endK = std::min<uint64_t>(static_cast<uint64_t>(request.y) + request.height,
+                                             (static_cast<uint64_t>(sourceY + 1) * request.fullHeight + height - 1) / height);
+
+        if (firstK < endK) {
+            for (unsigned j = 0; j < request.width; ++j) {
+                float r = 0.0f, g = 0.0f, b = 0.0f, a = 0.0f;
+                auto begin = offsets[j];
+                auto end = offsets[j + 1];
+                auto sourceIndex = static_cast<uint64_t>(request.x) + j;
+                auto sourceStart = sourceIndex * width / request.fullWidth;
+                for (auto k = begin; k < end; ++k, ++sourceStart) {
+                    const auto px = rgba + sourceStart * 4;
+                    const auto alpha = px[3];
+                    const auto w = weights[k];
+                    r += px[0] * alpha * w;
+                    g += px[1] * alpha * w;
+                    b += px[2] * alpha * w;
+                    a += alpha * 255.0f * w;
+                }
+                horizontal[j * 4 + 0] = r * (1.0f / 255.0f);
+                horizontal[j * 4 + 1] = g * (1.0f / 255.0f);
+                horizontal[j * 4 + 2] = b * (1.0f / 255.0f);
+                horizontal[j * 4 + 3] = a * (1.0f / 255.0f);
+            }
+            for (auto k = firstK; k < endK; ++k) {
+                auto lo = std::max(static_cast<uint64_t>(sourceY) * request.fullHeight, k * height);
+                auto hi = std::min(static_cast<uint64_t>(sourceY + 1) * request.fullHeight, (k + 1) * height);
+                auto w = static_cast<float>(static_cast<double>(hi - lo) / height);
+                auto dst = accumulator + static_cast<size_t>(k & 1u) * request.width * 4;
+                for (unsigned c = 0; c < request.width * 4; ++c) dst[c] += horizontal[c] * w;
+            }
+        }
+
+        while (nextOutput < request.y + request.height) {
+            auto last = (static_cast<uint64_t>(nextOutput + 1) * height - 1) / request.fullHeight;
+            if (sourceY != last) break;
+            auto slot = accumulator + static_cast<size_t>(nextOutput & 1u) * request.width * 4;
+            auto output = result.pixels + static_cast<size_t>(nextOutput - request.y) * request.width;
+            for (unsigned x = 0; x < request.width; ++x) {
+                const auto p = slot + x * 4;
+                auto sr = std::min(255.0f, std::max(0.0f, p[0]));
+                auto sg = std::min(255.0f, std::max(0.0f, p[1]));
+                auto sb = std::min(255.0f, std::max(0.0f, p[2]));
+                auto sa = std::min(255.0f, std::max(0.0f, p[3]));
+                // System uint32 is emitted in the same RGBA byte order as PngLoader.
+                output[x] = static_cast<uint32_t>(static_cast<unsigned>(sr + 0.5f)) |
+                            (static_cast<uint32_t>(static_cast<unsigned>(sg + 0.5f)) << 8) |
+                            (static_cast<uint32_t>(static_cast<unsigned>(sb + 0.5f)) << 16) |
+                            (static_cast<uint32_t>(static_cast<unsigned>(sa + 0.5f)) << 24);
+            }
+            std::memset(slot, 0, static_cast<size_t>(request.width) * 4 * sizeof(float));
+            ++nextOutput;
+        }
+        return true;
+    }
+
+    bool feed(const unsigned char* bytes, size_t count) override
+    {
+        if (failed) return false;
+        for (size_t i = 0; i < count; ++i) {
+            auto value = bytes[i];
+            adlerS1 += value;
+            if (adlerS1 >= 65521u) adlerS1 -= 65521u;
+            adlerS2 += adlerS1;
+            if (adlerS2 >= 65521u) adlerS2 -= 65521u;
+        }
+        inflateBytes += count;
+        while (count && !failed) {
+            if (row >= height) { result.error = 91; failed = true; return false; }
+            auto take = std::min<size_t>(count, rowBytes + 1 - rawPos);
+            std::memcpy(raw + rawPos, bytes, take);
+            rawPos += take;
+            bytes += take;
+            count -= take;
+            if (rawPos != rowBytes + 1) continue;
+
+            auto filter = raw[0];
+            auto byteWidth = (lodepng_get_bpp_lct(info.color.colortype, info.color.bitdepth) + 7u) / 8u;
+            auto failure = unfilterScanline(current, raw + 1, row ? previous : nullptr, byteWidth, static_cast<unsigned char>(filter), rowBytes);
+            if (failure) { result.error = failure; failed = true; return false; }
+            std::swap(previous, current);
+            rawPos = 0;
+
+            auto firstK = std::max<uint64_t>(request.y, (static_cast<uint64_t>(row) * request.fullHeight) / height);
+            auto endK = std::min<uint64_t>(static_cast<uint64_t>(request.y) + request.height,
+                                           (static_cast<uint64_t>(row + 1) * request.fullHeight + height - 1) / height);
+            if (firstK < endK) {
+                getPixelColorsRGBA8(rgba, width, previous, &info.color);
+                lodepng_color_transform_row(&icc, rgba, rgba, width);
+                finishRow(row);
+            }
+            ++row;
+            if ((row & 63u) == 0 && request.cancelled && request.cancelled(request.context)) {
+                result.error = LodePNGScaleResult::Cancelled;
+                failed = true;
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
+
+static unsigned readChunk_PLTE(LodePNGColorMode* color, const unsigned char* data, size_t chunkLength);
+static unsigned readChunk_tRNS(LodePNGColorMode* color, const unsigned char* data, size_t chunkLength);
+static unsigned readChunk_iCCP(LodePNGInfo* info, const LodePNGDecompressSettings* zlibsettings,
+                               const unsigned char* data, size_t chunkLength);
+
+
+void lodepng_scale_stream(const char* data, size_t size, LodePNGScaleRequest& request, LodePNGScaleResult& result)
+{
+    result.pixels = nullptr;
+    result.temporaryPeak = 0;
+    result.error = 0;
+    if (!data || !size || !request.srcWidth || !request.srcHeight || !request.fullWidth || !request.fullHeight ||
+        !request.width || !request.height || request.fullWidth > request.srcWidth || request.fullHeight > request.srcHeight ||
+        request.x > request.fullWidth - request.width || request.y > request.fullHeight - request.height) {
+        result.error = LodePNGScaleResult::Unsupported;
+        return;
+    }
+    if (request.cancelled && request.cancelled(request.context)) {
+        result.error = LodePNGScaleResult::Cancelled;
+        return;
+    }
+
+    const auto input = reinterpret_cast<const unsigned char*>(data);
+    LodePNGState state;
+    lodepng_state_init(&state);
+    unsigned width = 0, height = 0;
+    auto failure = lodepng_inspect(&width, &height, &state, input, size);
+    if (failure) {
+        result.error = failure;
+        lodepng_state_cleanup(&state);
+        return;
+    }
+    if (width != request.srcWidth || height != request.srcHeight || state.info_png.interlace_method != 0) {
+        result.error = LodePNGScaleResult::Unsupported;
+        lodepng_state_cleanup(&state);
+        return;
+    }
+
+    // Pass one validates chunk bounds and determines the exact compressed copy.
+    size_t idatSize = 0, offset = 33;
+    bool iend = false;
+    while (!iend) {
+        if (offset > size || size - offset < 12) { failure = 30; break; }
+        auto length = lodepng_read32bitInt(input + offset);
+        if (length > 2147483647u) { failure = 63; break; }
+        if (size - offset - 12 < length) { failure = 64; break; }
+        auto type = input + offset + 4;
+        if (!std::memcmp(type, "IDAT", 4)) {
+            if (length > size - idatSize) { failure = 95; break; }
+            idatSize += length;
+        } else if (!std::memcmp(type, "IEND", 4)) iend = true;
+        offset += static_cast<size_t>(length) + 12;
+    }
+    if (!failure && !idatSize) failure = 30;
+    if (failure) {
+        result.error = failure;
+        lodepng_state_cleanup(&state);
+        return;
+    }
+
+    // LodePNG's inflater tables and the bounded stream object are stack-local.
+    // Count a conservative fixed allowance for them before copying the IDAT.
+    constexpr uint64_t decoderOverhead = 65536;
+    result.temporaryPeak = idatSize + decoderOverhead;
+    if (request.progress) request.progress(request.context, result.temporaryPeak);
+    if (result.temporaryPeak > request.temporaryBudget) {
+        result.error = LodePNGScaleResult::Budget;
+        lodepng_state_cleanup(&state);
+        return;
+    }
+
+    auto idat = static_cast<unsigned char*>(tvg::malloc(idatSize));
+    if (!idat) {
+        result.error = 83;
+        lodepng_state_cleanup(&state);
+        return;
+    }
+
+    // Pass two collects IDAT and validates the color information that matters
+    // to row conversion (palette, transparency and ICC).
+    size_t copied = 0;
+    offset = 33;
+    iend = false;
+    while (!iend && !state.error) {
+        auto length = lodepng_read32bitInt(input + offset);
+        auto type = input + offset + 4;
+        auto payload = input + offset + 8;
+        if (!std::memcmp(type, "IDAT", 4)) {
+            lodepng_memcpy(idat + copied, payload, length);
+            copied += length;
+        } else if (!std::memcmp(type, "IEND", 4)) iend = true;
+        else if (!std::memcmp(type, "PLTE", 4)) state.error = readChunk_PLTE(&state.info_png.color, payload, length);
+        else if (!std::memcmp(type, "tRNS", 4)) state.error = readChunk_tRNS(&state.info_png.color, payload, length);
+        else if (!std::memcmp(type, "iCCP", 4)) state.error = readChunk_iCCP(&state.info_png, &state.decoder.zlibsettings, payload, length);
+        else if (!(type[0] & 32)) state.error = 69;
+        if (!iend) offset += static_cast<size_t>(length) + 12;
+    }
+    if (!state.error && state.info_png.color.colortype == LCT_PALETTE && !state.info_png.color.palette) state.error = 106;
+    if (state.error) {
+        result.error = state.error;
+        tvg::free(idat);
+        lodepng_state_cleanup(&state);
+        return;
+    }
+
+    auto bits = lodepng_get_bpp_lct(state.info_png.color.colortype, state.info_png.color.bitdepth);
+    auto lineBits = static_cast<uint64_t>(width) * bits;
+    auto lineBytes = (lineBits + 7u) / 8u;
+    if (!bits || !lineBytes || lineBytes > SIZE_MAX - 1 ||
+        static_cast<uint64_t>(height) > UINT64_MAX / (lineBytes + 1)) {
+        result.error = LodePNGScaleResult::TooLarge;
+        tvg::free(idat);
+        lodepng_state_cleanup(&state);
+        return;
+    }
+    auto expected = static_cast<uint64_t>(height) * (lineBytes + 1);
+    if (state.info_png.iccp_defined) {
+        result.temporaryPeak += state.info_png.iccp_profile_size;
+        if (request.progress) request.progress(request.context, result.temporaryPeak);
+        if (result.temporaryPeak > request.temporaryBudget) {
+            result.error = LodePNGScaleResult::Budget;
+            tvg::free(idat);
+            lodepng_state_cleanup(&state);
+            return;
+        }
+    }
+
+    auto pixelsCount = static_cast<uint64_t>(request.width) * request.height;
+    if (pixelsCount > SIZE_MAX / sizeof(uint32_t) || pixelsCount > UINT64_MAX / sizeof(uint32_t)) {
+        result.error = LodePNGScaleResult::TooLarge;
+        tvg::free(idat);
+        lodepng_state_cleanup(&state);
+        return;
+    }
+    result.pixels = tvg::malloc<uint32_t>(static_cast<size_t>(pixelsCount) * sizeof(uint32_t));
+    if (!result.pixels) {
+        result.error = 83;
+        tvg::free(idat);
+        lodepng_state_cleanup(&state);
+        return;
+    }
+
+    LodePNGColorTransform icc = {};
+    if (state.info_png.iccp_defined) {
+        failure = lodepng_color_transform_init(&icc, &state);
+        if (failure) {
+            // Match PngLoader: an ICC profile outside ThorVG's supported RGB
+            // subset is reported but normally decoded pixels remain usable.
+            TVGERR("PNG", "Unsupported ICC color profile");
+            icc.enabled = false;
+        }
+    }
+
+    LodePNGAreaSink sink(request, result, state.info_png, icc);
+    sink.width = width;
+    sink.height = height;
+    sink.temporary = result.temporaryPeak;
+    if (!sink.prepare()) {
+        if (!result.error) result.error = 83;
+        tvg::free(result.pixels);
+        result.pixels = nullptr;
+        tvg::free(idat);
+        lodepng_state_cleanup(&state);
+        return;
+    }
+
+    const auto settings = &state.decoder.zlibsettings;
+    failure = 0;
+    if (idatSize < 6) failure = 53;
+    else {
+        auto cmf = idat[0];
+        auto flg = idat[1];
+        if ((static_cast<unsigned>(cmf) * 256u + flg) % 31u != 0) failure = 24;
+        else if ((cmf & 15u) != 8 || (cmf >> 4) > 7) failure = 25;
+        else if (flg & 32u) failure = 26;
+    }
+    if (!failure) {
+        LodePNGStreamInflator inflator(&sink);
+        failure = streamInflate(&inflator, idat + 2, idatSize - 2, settings);
+        if (!failure && sink.inflateBytes != expected) failure = 91;
+        if (!failure && !settings->ignore_adler32) {
+            auto wanted = lodepng_read32bitInt(idat + idatSize - 4);
+            auto actual = (sink.adlerS2 << 16u) | sink.adlerS1;
+            if (wanted != actual) failure = 58;
+        }
+        if (!failure && (sink.row != height || sink.nextOutput != request.y + request.height)) failure = 91;
+        if (failure && !result.error) result.error = failure;
+    } else result.error = failure;
+
+    result.temporaryPeak = std::max(result.temporaryPeak, sink.temporary);
+    if (result.error) {
+        tvg::free(result.pixels);
+        result.pixels = nullptr;
+    }
+    tvg::free(idat);
+    lodepng_state_cleanup(&state);
+}
+
+
 static unsigned readChunk_PLTE(LodePNGColorMode* color, const unsigned char* data, size_t chunkLength)
 {
     unsigned pos = 0, i;

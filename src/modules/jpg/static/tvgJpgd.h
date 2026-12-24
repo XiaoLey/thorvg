@@ -32,6 +32,8 @@ jpeg_decoder* jpgdHeader(const char* data, int size, int* width, int* height);
 jpeg_decoder* jpgdHeader(const char* filename, int* width, int* height);
 #endif
 unsigned char* jpgdDecompress(jpeg_decoder* decoder);
+int jpgdBeginDecoding(jpeg_decoder* decoder);
+int jpgdDecodeScanline(jpeg_decoder* decoder, unsigned char* dst);
 void jpgdDelete(jpeg_decoder* decoder);
 
 #endif //_TVG_JPGD_H_

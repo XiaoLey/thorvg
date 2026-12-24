@@ -49,6 +49,7 @@
 #define _TVG_LODEPNG_H_
 
 #include <stddef.h>
+#include <stdint.h>
 
 /*The PNG color types (also used for raw image).*/
 enum LodePNGColorType
@@ -208,10 +209,44 @@ struct LodePNGState
     unsigned error;
 };
 
+// Reusable iCCP -> sRGB transform. Keeping this out of the per-row path avoids
+// reparsing the profile and rebuilding the 8-bit transfer tables for every row.
+struct LodePNGColorTransform
+{
+    float matrix[9];
+    float gamma[3][256];
+    bool enabled;
+};
+
+// Bounded, row-oriented RGBA8 decode for static (non-interlaced) PNG images.
+// Rows are emitted in premultiplied ABGR8888 after area sampling to the
+// requested target rectangle. No source-sized RGBA allocation is made.
+struct LodePNGScaleRequest
+{
+    unsigned srcWidth, srcHeight;
+    unsigned fullWidth, fullHeight;  // target grid at this sampling density
+    unsigned x, y, width, height;    // covered target rectangle
+    uint64_t temporaryBudget;        // compressed copy + decoder rows + accumulators
+    const void* context;
+    bool (*cancelled)(const void* context);
+    void (*progress)(const void* context, uint64_t temporaryBytes);
+};
+
+struct LodePNGScaleResult
+{
+    uint32_t* pixels;
+    uint64_t temporaryPeak;
+    unsigned error;                  // LodePNG error, or the values below
+    enum : unsigned {Ok = 0, TooLarge = 0x80000001u, Cancelled = 0x80000002u, Unsupported = 0x80000003u, Budget = 0x80000004u};
+};
+
 void lodepng_state_init(LodePNGState* state);
 void lodepng_state_cleanup(LodePNGState* state);
 unsigned lodepng_decode(unsigned char** out, unsigned* w, unsigned* h, LodePNGState* state, const unsigned char* in, size_t insize);
 unsigned lodepng_inspect(unsigned* w, unsigned* h, LodePNGState* state, const unsigned char* in, size_t insize);
 unsigned lodepng_toSrgb(unsigned char* out, const unsigned char* in, unsigned w, unsigned h, const LodePNGState* state);
+unsigned lodepng_color_transform_init(LodePNGColorTransform* transform, const LodePNGState* state);
+void lodepng_color_transform_row(const LodePNGColorTransform* transform, unsigned char* out, const unsigned char* in, unsigned width);
+void lodepng_scale_stream(const char* data, size_t size, LodePNGScaleRequest& request, LodePNGScaleResult& result);
 
 #endif //_TVG_LODEPNG_H_

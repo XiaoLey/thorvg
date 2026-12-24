@@ -102,7 +102,7 @@ void LottieLoader::release()
 LottieLoader::LottieLoader() :
     AnimLoader(FileType::Lot)
 {
-
+    builder.images = &images;
 }
 
 
@@ -213,6 +213,10 @@ Result LottieLoader::open(const char* data, uint32_t size, const LoaderOps& _ops
     owner = ops->owner;
     dirName = ops->rpath ? duplicate(ops->rpath) : duplicate(".");
     builder.resolver = ops->resolver;
+    if (ops->policy) {
+        auto result = images.policy(*static_cast<const tvg::LottieAnimation::ImagePolicy*>(ops->policy));
+        if (result != Result::Success) return result;
+    }
 
     return header();
 }
@@ -226,6 +230,10 @@ Result LottieLoader::open(const char* path, const LoaderOps& ops)
         dirName = tvg::dirname(path);
         owner = Ownership::Transfer;
         builder.resolver = static_cast<const PictureOps*>(&ops)->resolver;
+        if (auto policy = static_cast<const PictureOps*>(&ops)->policy) {
+            auto result = images.policy(*static_cast<const tvg::LottieAnimation::ImagePolicy*>(policy));
+            if (result != Result::Success) return result;
+        }
         return header();
     }
     return Result::InvalidArguments;
@@ -573,4 +581,43 @@ bool LottieLoader::staticColorUsed()
 {
     sync();
     return comp && comp->staticColorUsed;
+}
+
+
+Result LottieLoader::imagePolicy(const tvg::LottieAnimation::ImagePolicy& value)
+{
+    // Freeze active work before replacing the snapshot and its private cache.
+    sync();
+    auto result = images.policy(value);
+    if (result != Result::Success) return result;
+    if (comp) {
+        comp->clear();
+        images.prune();
+        build = true;
+    }
+    return Result::Success;
+}
+
+
+tvg::LottieAnimation::ImageIssue LottieLoader::imageIssue() const
+{
+    return images.issue();
+}
+
+
+Result LottieLoader::imageResult() const
+{
+    return images.result();
+}
+
+
+uint32_t LottieLoader::imageReports() const
+{
+    return images.reports();
+}
+
+
+bool LottieLoader::imageReport(uint32_t index, tvg::LottieAnimation::ImageReport& out) const
+{
+    return images.report(index, out);
 }

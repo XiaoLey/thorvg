@@ -47,6 +47,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include "tvgMath.h"
 #include "tvgLodePng.h"
 
@@ -421,36 +422,49 @@ static inline void _convertRGBPixel(unsigned char* out, const unsigned char* in,
 /* External Class Implementation                                        */
 /************************************************************************/
 
-// This customizes LodePNG's generic color conversion for ThorVG's fixed RGBA8 input and sRGB output.
-unsigned lodepng_toSrgb(unsigned char* out, const unsigned char* in, unsigned w, unsigned h, const LodePNGState* state_in)
+unsigned lodepng_color_transform_init(LodePNGColorTransform* result, const LodePNGState* state_in)
 {
-    // Skip the temporary sRGB output state. Upstream copies info_raw only
-    // to preserve the input format; ThorVG always outputs RGBA8 sRGB, 8bit.
-
-    // --- start of the expanded convertRGBModel() path ---
-
-    // Expand convertRGBModel() into setup and per-pixel stages to avoid
-    // its full-image buffers; lodepng_decode() already provides RGBA8.
-
-    // Skip modelsEqual(); this function is called only for iCCP input,
-    // which upstream always treats as different from the default sRGB target.
-
     Matrix source;
-    float whitepoint[3], gammatable[3][256];  // 256 = 8bit depth
-    auto error = _convertToXYZ_setup(&source, whitepoint, gammatable, state_in);
+    float whitepoint[3];
+    result->enabled = false;
+    auto error = _convertToXYZ_setup(&source, whitepoint, result->gamma, state_in);
     if (error) return error;
 
     Matrix transform;
     error = _convertFromXYZ_setup(&transform, whitepoint);
     if (error) return error;
+    transform = transform * source;
+    result->matrix[0] = transform.e11; result->matrix[1] = transform.e12; result->matrix[2] = transform.e13;
+    result->matrix[3] = transform.e21; result->matrix[4] = transform.e22; result->matrix[5] = transform.e23;
+    result->matrix[6] = transform.e31; result->matrix[7] = transform.e32; result->matrix[8] = transform.e33;
+    result->enabled = true;
+    return 0;
+}
 
-    transform = transform * source;  //combine transforms once for the pixel path
-
-    for (size_t i = 0, n = static_cast<size_t>(w) * h; i < n; i++) {
-        _convertRGBPixel(out, in, transform, gammatable);
-        out += 4;
-        in += 4;
+void lodepng_color_transform_row(const LodePNGColorTransform* transform, unsigned char* out, const unsigned char* in, unsigned width)
+{
+    if (!transform->enabled) {
+        std::memcpy(out, in, static_cast<size_t>(width) * 4);
+        return;
     }
+    Matrix matrix = {transform->matrix[0], transform->matrix[1], transform->matrix[2],
+                     transform->matrix[3], transform->matrix[4], transform->matrix[5],
+                     transform->matrix[6], transform->matrix[7], transform->matrix[8]};
+    for (size_t i = 0; i < width; ++i) {
+        _convertRGBPixel(out + i * 4, in + i * 4, matrix, transform->gamma);
+    }
+}
 
+// This customizes LodePNG's generic color conversion for ThorVG's fixed RGBA8 input and sRGB output.
+unsigned lodepng_toSrgb(unsigned char* out, const unsigned char* in, unsigned w, unsigned h, const LodePNGState* state_in)
+{
+    LodePNGColorTransform transform;
+    auto error = lodepng_color_transform_init(&transform, state_in);
+    if (error) return error;
+    for (size_t y = 0; y < h; ++y) {
+        lodepng_color_transform_row(&transform, out, in, w);
+        out += static_cast<size_t>(w) * 4;
+        in += static_cast<size_t>(w) * 4;
+    }
     return 0;
 }

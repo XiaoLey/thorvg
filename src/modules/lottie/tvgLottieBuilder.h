@@ -33,6 +33,7 @@
 #include "thorvg_lottie.h"
 
 struct LottieComposition;
+struct LottieImageManager;
 
 struct RenderRepeater
 {
@@ -179,12 +180,15 @@ struct LottieBuilder
 
     const AssetResolver* resolver = nullptr;  //do not free this
     AudioResolver audioResolver;
+    LottieImageManager* images = nullptr;  //optional, owned by LottieLoader
     LottieTween tween;
     float volume = 1.0f;
 
 private:
     uint32_t curRev = 0;  // transform cache key for the current evaluation, restored after visiting a nested precomp.
     uint32_t revCnt = 0;  // advances on every root and precomp evaluation to distinguish different frames of shared layers.
+    Matrix outerTransform = tvg::identity(); // accumulated precomposition transforms for the active image evaluation
+    bool cropBlocked = false; // an ancestor effect/mask may sample outside the visible rectangle
     Array<LottieLayer*> setMatteStack;  // active Set Matte targets, guards cyclic source references.
     Array<LottieLayer*> setMatteCycle;  // layers classified as part of a cyclic Set Matte chain this frame.
 
