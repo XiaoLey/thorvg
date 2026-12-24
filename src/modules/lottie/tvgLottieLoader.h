@@ -91,6 +91,8 @@ struct LottieLoader : AnimLoader, Task
     void resolver(std::function<void(const tvg::LottieAudioResolver&, void*)> func, void* data);
     void volume(float value);
     float volume();
+    Result staticColorFallback(bool enable);
+    bool staticColorUsed();
 
 private:
     const char* content = nullptr;  // lottie file data
@@ -107,6 +109,7 @@ private:
     Key key;
     char* dirName = nullptr;  // base resource directory
     bool build = true;        // require building the lottie scene
+    bool colorFallback = false; // caller opted in to static RGBA fallback for missing color controllers
 
     bool ready();
     Result header();

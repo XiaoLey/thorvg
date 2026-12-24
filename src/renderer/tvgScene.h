@@ -289,6 +289,14 @@ struct SceneImpl : Scene
                         ret = new RenderEffectTritone(*(RenderEffectTritone*)(p));
                         break;
                     }
+                    case SceneEffect::BoxBlur: {
+                        ret = new RenderEffectBoxBlur(*(RenderEffectBoxBlur*)(p));
+                        break;
+                    }
+                    case SceneEffect::HueSaturation: {
+                        ret = new RenderEffectHueSaturation(*(RenderEffectHueSaturation*)(p));
+                        break;
+                    }
                     default: break;
                 }
                 if (ret) {
@@ -436,6 +444,14 @@ struct SceneImpl : Scene
             }
             case SceneEffect::MotionBlur: {
                 re = RenderEffectMotionBlur::gen(args);
+                break;
+            }
+            case SceneEffect::BoxBlur: {
+                re = RenderEffectBoxBlur::gen(args);
+                break;
+            }
+            case SceneEffect::HueSaturation: {
+                re = RenderEffectHueSaturation::gen(args);
                 break;
             }
             default: break;

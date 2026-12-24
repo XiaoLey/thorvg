@@ -287,7 +287,9 @@ enum struct SceneEffect : uint8_t
     Fill,          ///< Override the scene content color with a given fill information. Param(4) = {color_R(int)[0 - 255], color_G(int)[0 - 255], color_B(int)[0 - 255], opacity(int)[0 - 255]}
     Tint,          ///< Tinting the current scene color with a given black, white color parameters. Param(7) = {black_R(int)[0 - 255], black_G(int)[0 - 255], black_B(int)[0 - 255], white_R(int)[0 - 255], white_G(int)[0 - 255], white_B(int)[0 - 255], intensity(double)[0 - 100]}
     Tritone,       ///< Apply a tritone color effect to the scene using three color parameters for shadows, midtones, and highlights. A blending factor determines the mix between the original color and the tritone colors. Param(9) = {Shadow_R(int)[0 - 255], Shadow_G(int)[0 - 255], Shadow_B(int)[0 - 255], Midtone_R(int)[0 - 255], Midtone_G(int)[0 - 255], Midtone_B(int)[0 - 255], Highlight_R(int)[0 - 255], Highlight_G(int)[0 - 255], Highlight_B(int)[0 - 255], Blend(int)[0 - 255]}
-    MotionBlur     ///< Apply a centered linear motion blur. Param(3) = {distance(double)[>= 0, scene-local units], angle(double)[degrees, clockwise from the positive X axis], quality(int)[0 - 100]} @since 1.2
+    MotionBlur,    ///< Apply a centered linear motion blur. Param(3) = {distance(double)[>= 0, scene-local units], angle(double)[degrees, clockwise from the positive X axis], quality(int)[0 - 100]} @since 1.2
+    BoxBlur,       ///< Apply an iterated separable box blur. Param(3) = {radius(double)[>= 0, scene-local units], iterations(int)[1 - 50], direction(int)[both: 0 / horizontal: 1 / vertical: 2]}. Pixels outside the scene region are transparent.
+    HueSaturation  ///< Adjust hue, saturation and lightness in HSL. Param(7) = {hue(double)[degrees], saturation(double)[-100 - 100], lightness(double)[-100 - 100], colorize(int)[0 / 1], colorizeHue(double)[degrees], colorizeSaturation(double)[-100 - 100], colorizeLightness(double)[-100 - 100]}. Alpha is preserved.
 };
 
 /**

@@ -1207,4 +1207,151 @@ void main()
 } 
 )";
 
+const char* EFFECT_BOXBLUR_HORIZONTAL = R"(
+uniform sampler2D uSrcTexture;
+layout(std140) uniform BoxBlur {
+    float radius;
+    float frac;
+    float invWeight;
+    float padding;
+} uBoxBlur;
+
+layout(std140) uniform Viewport {
+    vec4 vp;
+} uViewport;
+
+in vec2 vUV;
+out vec4 FragColor;
+
+void main()
+{
+    vec2 texelSize = 1.0 / vec2(textureSize(uSrcTexture, 0));
+    int px = int(floor(gl_FragCoord.x));
+    int xMin = int(uViewport.vp.x);
+    int xMax = int(uViewport.vp.z);
+    int maxSpan = max(xMax - xMin, 1);
+    float support = uBoxBlur.radius + (uBoxBlur.frac > 0.0 ? 1.0 : 0.0);
+    int span = maxSpan;
+    if (support < float(maxSpan)) span = int(support);
+    int first = max(-span, xMin - px);
+    int last = min(span, xMax - 1 - px);
+    vec4 sum = vec4(0.0);
+    for (int i = first; i <= last; ++i) {
+        float weight = (float(abs(i)) <= uBoxBlur.radius) ? 1.0 : uBoxBlur.frac;
+        if (weight > 0.0) sum += texture(uSrcTexture, vUV + vec2(float(i) * texelSize.x, 0.0)) * weight;
+    }
+    FragColor = sum * uBoxBlur.invWeight;
+}
+)";
+
+const char* EFFECT_BOXBLUR_VERTICAL = R"(
+uniform sampler2D uSrcTexture;
+layout(std140) uniform BoxBlur {
+    float radius;
+    float frac;
+    float invWeight;
+    float padding;
+} uBoxBlur;
+
+layout(std140) uniform Viewport {
+    vec4 vp;
+} uViewport;
+
+in vec2 vUV;
+out vec4 FragColor;
+
+void main()
+{
+    vec2 texelSize = 1.0 / vec2(textureSize(uSrcTexture, 0));
+    int py = int(floor(gl_FragCoord.y));
+    int yMin = int(uViewport.vp.y);
+    int yMax = int(uViewport.vp.w);
+    int maxSpan = max(yMax - yMin, 1);
+    float support = uBoxBlur.radius + (uBoxBlur.frac > 0.0 ? 1.0 : 0.0);
+    int span = maxSpan;
+    if (support < float(maxSpan)) span = int(support);
+    int first = max(-span, yMin - py);
+    int last = min(span, yMax - 1 - py);
+    vec4 sum = vec4(0.0);
+    for (int i = first; i <= last; ++i) {
+        float weight = (float(abs(i)) <= uBoxBlur.radius) ? 1.0 : uBoxBlur.frac;
+        if (weight > 0.0) sum += texture(uSrcTexture, vUV + vec2(0.0, float(i) * texelSize.y)) * weight;
+    }
+    FragColor = sum * uBoxBlur.invWeight;
+}
+)";
+
+const char* EFFECT_HUESATURATION = R"(
+uniform sampler2D uSrcTexture;
+layout(std140) uniform Params {
+    vec4 params[3];
+} uParams;
+
+in vec2 vUV;
+out vec4 FragColor;
+
+float hueToRgb(float p, float q, float t)
+{
+    if (t < 0.0) t += 1.0;
+    else if (t > 1.0) t -= 1.0;
+    if (t < 1.0 / 6.0) return p + (q - p) * 6.0 * t;
+    if (t < 0.5) return q;
+    if (t < 2.0 / 3.0) return p + (q - p) * (2.0 / 3.0 - t) * 6.0;
+    return p;
+}
+
+void main()
+{
+    vec4 orig = texture(uSrcTexture, vUV);
+    if (orig.a <= 0.0) {
+        FragColor = orig;
+        return;
+    }
+
+    vec3 rgb = clamp(orig.rgb / orig.a, 0.0, 1.0);
+    float mx = max(max(rgb.r, rgb.g), rgb.b);
+    float mn = min(min(rgb.r, rgb.g), rgb.b);
+    float l = (mx + mn) * 0.5;
+    float d = mx - mn;
+    float h = 0.0;
+    float s = 0.0;
+    if (d > 0.0) {
+        float denom = 1.0 - abs(2.0 * l - 1.0);
+        s = (denom > 0.0) ? d / denom : 0.0;
+        if (mx == rgb.r) h = (rgb.g - rgb.b) / d + ((rgb.g < rgb.b) ? 6.0 : 0.0);
+        else if (mx == rgb.g) h = (rgb.b - rgb.r) / d + 2.0;
+        else h = (rgb.r - rgb.g) / d + 4.0;
+        h = fract(h / 6.0);
+    }
+
+    float hue = uParams.params[0].x;
+    float saturation = uParams.params[0].y;
+    float lightness = uParams.params[0].z;
+    if (uParams.params[0].w != 0.0) {
+        h = fract(uParams.params[1].x / 360.0);
+        s = clamp(uParams.params[1].y / 100.0, 0.0, 1.0);
+        float k = uParams.params[1].z > 0.0 ? 1.0 - l : l;
+        l = clamp(l + uParams.params[1].z / 100.0 * k, 0.0, 1.0);
+    } else {
+        h = fract(h + hue / 360.0);
+        float sat = saturation / 100.0;
+        float s2 = sat >= 0.0 ? s + (1.0 - s) * sat * min(s, 1.0) : s * (1.0 + sat);
+        float light = lightness / 100.0;
+        float l2 = light >= 0.0 ? l + (1.0 - l) * light : l * (1.0 + light);
+        s = clamp(s2, 0.0, 1.0);
+        l = clamp(l2, 0.0, 1.0);
+    }
+
+    vec3 outRgb;
+    if (s <= 0.0) {
+        outRgb = vec3(l);
+    } else {
+        float q = l < 0.5 ? l * (1.0 + s) : l + s - l * s;
+        float p = 2.0 * l - q;
+        outRgb = vec3(hueToRgb(p, q, h + 1.0 / 3.0), hueToRgb(p, q, h), hueToRgb(p, q, h - 1.0 / 3.0));
+    }
+    FragColor = vec4(clamp(outRgb, 0.0, 1.0) * orig.a, orig.a);
+}
+)";
+
 #undef TVG_COMPOSE_SHADER

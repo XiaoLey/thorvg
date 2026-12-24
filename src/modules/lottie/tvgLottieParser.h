@@ -108,14 +108,27 @@ private:
     void parseFontData(LottieFont* font, const char* data);
     LottieMarker* parseMarker();
 
-    bool parseEffect(LottieEffect* effect, void(LottieParser::*func)(LottieEffect*, int));
-    void parseCustom(LottieEffect* effect, int idx);
-    void parseStroke(LottieEffect* effect, int idx);
-    void parseTritone(LottieEffect* effect, int idx);
-    void parseTint(LottieEffect* effect, int idx);
-    void parseFill(LottieEffect* effect, int idx);
-    void parseGaussianBlur(LottieEffect* effect, int idx);
-    void parseDropShadow(LottieEffect* effect, int idx);
+    bool parseEffect(LottieEffect* effect, LottieProperty*(LottieParser::*func)(LottieEffect*, int));
+    LottieProperty* parseCustom(LottieEffect* effect, int idx);
+    LottieProperty* parseStroke(LottieEffect* effect, int idx);
+    LottieProperty* parseTritone(LottieEffect* effect, int idx);
+    LottieProperty* parseTint(LottieEffect* effect, int idx);
+    LottieProperty* parseFill(LottieEffect* effect, int idx);
+    LottieProperty* parseGaussianBlur(LottieEffect* effect, int idx);
+    LottieProperty* parseDropShadow(LottieEffect* effect, int idx);
+    LottieProperty* parseSetMatte(LottieEffect* effect, int idx);
+
+    void parsePuppet(LottieFxPuppet* puppet);
+    void parsePuppetArap(LottieFxPuppet* puppet);
+    void parsePuppetMeshGroup(LottieFxPuppet* puppet);
+    void parsePuppetMeshAtom(LottieFxPuppet* puppet, bool& topology, bool& triangles);
+    void parsePuppetPosPins(LottieFxPuppet* puppet);
+    void parsePuppetPinAtom(LottieFxPuppet* puppet);
+    bool consumePuppetArrayNonEmpty();
+    bool consumePuppetTopology();
+    bool consumePuppetNumber(float& out);
+    bool consumePuppetPosition();
+    bool consumePuppetPositionArray();
 
     bool parseDirection(LottieShape* shape, const char* key);
     bool parseCommon(LottieObject* obj, const char* key);

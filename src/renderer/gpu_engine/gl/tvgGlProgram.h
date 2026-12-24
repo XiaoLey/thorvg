@@ -46,6 +46,7 @@ enum class GlShaderUniformBlock : uint8_t
     BlendRegion,
     GradientInfo,
     ColorInfo,
+    BoxBlur,
     Count,
 };
 

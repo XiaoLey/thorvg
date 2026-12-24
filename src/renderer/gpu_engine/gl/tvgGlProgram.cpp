@@ -47,6 +47,7 @@ static const char* const UNIFORM_BLOCK_NAMES[] = {
     "BlendRegion",
     "GradientInfo",
     "ColorInfo",
+    "BoxBlur",
 };
 
 static_assert(sizeof(UNIFORM_NAMES) / sizeof(UNIFORM_NAMES[0]) == static_cast<uint32_t>(GlShaderUniform::Count), "Missing uniform name");

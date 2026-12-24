@@ -712,6 +712,8 @@ void SwRenderer::prepare(RenderEffect* effect, const Matrix& transform)
         case SceneEffect::Fill: effectFillUpdate(static_cast<RenderEffectFill*>(effect)); break;
         case SceneEffect::Tint: effectTintUpdate(static_cast<RenderEffectTint*>(effect)); break;
         case SceneEffect::Tritone: effectTritoneUpdate(static_cast<RenderEffectTritone*>(effect)); break;
+        case SceneEffect::BoxBlur: effectBoxBlurUpdate(static_cast<RenderEffectBoxBlur*>(effect), transform); break;
+        case SceneEffect::HueSaturation: effectHueSaturationUpdate(static_cast<RenderEffectHueSaturation*>(effect)); break;
         default: break;
     }
 }
@@ -785,6 +787,7 @@ bool SwRenderer::region(RenderEffect* effect)
         case SceneEffect::MotionBlur: return effectMotionBlurRegion(static_cast<RenderEffectMotionBlur*>(effect));
         case SceneEffect::GaussianBlur: return effectGaussianBlurRegion(static_cast<RenderEffectGaussianBlur*>(effect));
         case SceneEffect::DropShadow: return effectDropShadowRegion(static_cast<RenderEffectDropShadow*>(effect));
+        case SceneEffect::BoxBlur: return effectBoxBlurRegion(static_cast<RenderEffectBoxBlur*>(effect));
         default: return false;
     }
 }
@@ -829,6 +832,12 @@ bool SwRenderer::render(RenderCompositor* cmp, const RenderEffect* effect, bool 
         }
         case SceneEffect::Tritone: {
             return effectTritone(p, static_cast<const RenderEffectTritone*>(effect), direct);
+        }
+        case SceneEffect::BoxBlur: {
+            return effectBoxBlur(p, request(surface->channelSize, true), static_cast<const RenderEffectBoxBlur*>(effect));
+        }
+        case SceneEffect::HueSaturation: {
+            return effectHueSaturation(p, static_cast<const RenderEffectHueSaturation*>(effect), direct);
         }
         default: return false;
     }

@@ -83,5 +83,8 @@ extern const char* EFFECT_MOTIONBLUR;
 extern const char* EFFECT_FILL;
 extern const char* EFFECT_TINT;
 extern const char* EFFECT_TRITONE;
+extern const char* EFFECT_BOXBLUR_HORIZONTAL;
+extern const char* EFFECT_BOXBLUR_VERTICAL;
+extern const char* EFFECT_HUESATURATION;
 
 #endif /* _TVG_GL_SHADERSRC_H_ */

@@ -393,6 +393,52 @@ inline void sceneEffects(Canvas* canvas)
     REQUIRE(canvas->draw() == Result::Success);
     REQUIRE(canvas->sync() == Result::Success);
 
+    // Box Blur
+    REQUIRE(scene->add(SceneEffect::Clear) == Result::Success);
+    REQUIRE(scene->add(SceneEffect::BoxBlur, 3.9, 3, 0) == Result::Success);
+    REQUIRE(canvas->update() == Result::Success);
+    REQUIRE(canvas->draw() == Result::Success);
+    REQUIRE(canvas->sync() == Result::Success);
+
+    REQUIRE(scene->add(SceneEffect::Clear) == Result::Success);
+    REQUIRE(scene->add(SceneEffect::BoxBlur, 1.5, 2, 1) == Result::Success);
+    REQUIRE(canvas->update() == Result::Success);
+    REQUIRE(canvas->draw() == Result::Success);
+    REQUIRE(canvas->sync() == Result::Success);
+
+    REQUIRE(scene->add(SceneEffect::Clear) == Result::Success);
+    REQUIRE(scene->add(SceneEffect::BoxBlur, 2.0, 1, 2) == Result::Success);
+    REQUIRE(canvas->update() == Result::Success);
+    REQUIRE(canvas->draw() == Result::Success);
+    REQUIRE(canvas->sync() == Result::Success);
+
+    // Hue/Saturation
+    REQUIRE(scene->add(SceneEffect::Clear) == Result::Success);
+    REQUIRE(scene->add(SceneEffect::HueSaturation, 37.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0) == Result::Success);
+    REQUIRE(canvas->update() == Result::Success);
+    REQUIRE(canvas->draw() == Result::Success);
+    REQUIRE(canvas->sync() == Result::Success);
+
+    REQUIRE(scene->add(SceneEffect::Clear) == Result::Success);
+    REQUIRE(scene->add(SceneEffect::HueSaturation, 0.0, 50.0, -20.0, 0, 0.0, 0.0, 0.0) == Result::Success);
+    REQUIRE(canvas->update() == Result::Success);
+    REQUIRE(canvas->draw() == Result::Success);
+    REQUIRE(canvas->sync() == Result::Success);
+
+    REQUIRE(scene->add(SceneEffect::Clear) == Result::Success);
+    REQUIRE(scene->add(SceneEffect::HueSaturation, 0.0, 0.0, 0.0, 1, 120.0, 60.0, 10.0) == Result::Success);
+    REQUIRE(canvas->update() == Result::Success);
+    REQUIRE(canvas->draw() == Result::Success);
+    REQUIRE(canvas->sync() == Result::Success);
+
+    // Box Blur + Hue/Saturation
+    REQUIRE(scene->add(SceneEffect::Clear) == Result::Success);
+    REQUIRE(scene->add(SceneEffect::BoxBlur, 2.5, 2, 0) == Result::Success);
+    REQUIRE(scene->add(SceneEffect::HueSaturation, 37.0, 10.0, 0.0, 0, 0.0, 0.0, 0.0) == Result::Success);
+    REQUIRE(canvas->update() == Result::Success);
+    REQUIRE(canvas->draw() == Result::Success);
+    REQUIRE(canvas->sync() == Result::Success);
+
     // Tritone + Gaussian Blur + Motion Blur + Drop Shadow
     REQUIRE(scene->add(SceneEffect::GaussianBlur, 1.5, 0, 0, 75) == Result::Success);
     REQUIRE(scene->add(SceneEffect::MotionBlur, 10.0, 45.0, 75) == Result::Success);

@@ -185,6 +185,8 @@ struct LottieBuilder
 private:
     uint32_t curRev = 0;  // transform cache key for the current evaluation, restored after visiting a nested precomp.
     uint32_t revCnt = 0;  // advances on every root and precomp evaluation to distinguish different frames of shared layers.
+    Array<LottieLayer*> setMatteStack;  // active Set Matte targets, guards cyclic source references.
+    Array<LottieLayer*> setMatteCycle;  // layers classified as part of a cyclic Set Matte chain this frame.
 
     void updateAudio(LottieComposition* comp, LottieLayer* layer, float frameNo, bool active);
     void appendRect(LottieRect* rect, Shape* shape, Point& pos, Point& size, float r, bool clockwise, RenderContext* ctx);
@@ -194,6 +196,8 @@ private:
 
     void updateStrokeEffect(LottieLayer* layer, LottieFxStroke* effect, float frameNo);
     void updateEffect(LottieLayer* layer, float frameNo, uint8_t quality);
+    LottieEffect::Status updateCustomEffect(LottieLayer* layer, LottieFxCustom* effect, float frameNo);
+    bool updateSetMatte(LottieComposition* comp, float frameNo, LottieLayer* layer);
     void updateLayer(LottieComposition* comp, Scene* scene, LottieLayer* layer, float frameNo);
     bool updateMatte(LottieComposition* comp, float frameNo, LottieLayer* layer);
     void updatePrecomp(LottieComposition* comp, LottieLayer* precomp, float frameNo);

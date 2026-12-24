@@ -613,6 +613,11 @@ void effectTintUpdate(RenderEffectTint* effect);
 bool effectTint(SwCompositor* cmp, const RenderEffectTint* params, bool direct);
 void effectTritoneUpdate(RenderEffectTritone* effect);
 bool effectTritone(SwCompositor* cmp, const RenderEffectTritone* params, bool direct);
+void effectBoxBlurUpdate(RenderEffectBoxBlur* effect, const Matrix& transform);
+bool effectBoxBlurRegion(RenderEffectBoxBlur* effect);
+bool effectBoxBlur(SwCompositor* cmp, SwSurface* surface, const RenderEffectBoxBlur* params);
+void effectHueSaturationUpdate(RenderEffectHueSaturation* effect);
+bool effectHueSaturation(SwCompositor* cmp, const RenderEffectHueSaturation* params, bool direct);
 
 uint32_t blendDifference(TVG_UNUSED const SwSurface* surface, uint32_t s, uint32_t d);
 uint32_t blendExclusion(TVG_UNUSED const SwSurface* surface, uint32_t s, uint32_t d);

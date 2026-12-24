@@ -175,6 +175,20 @@ float LottieAnimation::volume() const noexcept
 }
 
 
+Result LottieAnimation::staticColorFallback(bool enable) noexcept
+{
+    FETCH_LOADER(Result::InsufficientCondition);
+    return loader->staticColorFallback(enable);
+}
+
+
+bool LottieAnimation::staticColorUsed() const noexcept
+{
+    FETCH_LOADER(false);
+    return loader->staticColorUsed();
+}
+
+
 LottieAnimation* LottieAnimation::gen() noexcept
 {
     return new LottieAnimation;

@@ -44,6 +44,9 @@ private:
     GlProgram* pFill{};
     GlProgram* pTint{};
     GlProgram* pTritone{};
+    GlProgram* pBoxBlurH{};
+    GlProgram* pBoxBlurV{};
+    GlProgram* pHueSaturation{};
 
     void update(RenderEffectMotionBlur* effect, const Matrix& transform);
     void update(RenderEffectGaussianBlur* effect, const Matrix& transform);
@@ -51,14 +54,18 @@ private:
     void update(RenderEffectFill* effect, const Matrix& transform);
     void update(RenderEffectTint* effect, const Matrix& transform);
     void update(RenderEffectTritone* effect, const Matrix& transform);
+    void update(RenderEffectBoxBlur* effect, const Matrix& transform);
+    void update(RenderEffectHueSaturation* effect, const Matrix& transform);
 
     bool region(RenderEffectMotionBlur* effect);
     bool region(RenderEffectGaussianBlur* effect);
     bool region(RenderEffectDropShadow* effect);
+    bool region(RenderEffectBoxBlur* effect);
 
     GlRenderTask* render(RenderEffectMotionBlur* effect, GlRenderTarget* dstFbo, Array<GlRenderTargetPool*>& blendPool, const RenderRegion& vp, uint32_t voffset, uint32_t ioffset);
     GlRenderTask* render(RenderEffectGaussianBlur* effect, GlRenderTarget* dstFbo, Array<GlRenderTargetPool*>& blendPool, const RenderRegion& vp, uint32_t voffset, uint32_t ioffset);
     GlRenderTask* render(RenderEffectDropShadow* effect, GlRenderTarget* dstFbo, Array<GlRenderTargetPool*>& blendPool, const RenderRegion& vp, uint32_t voffset, uint32_t ioffset);
+    GlRenderTask* render(RenderEffectBoxBlur* effect, GlRenderTarget* dstFbo, Array<GlRenderTargetPool*>& blendPool, const RenderRegion& vp, uint32_t voffset, uint32_t ioffset);
     GlRenderTask* render(RenderEffect* effect, GlRenderTarget* dstFbo, Array<GlRenderTargetPool*>& blendPool, const RenderRegion& vp, uint32_t voffset, uint32_t ioffset);
 };
 

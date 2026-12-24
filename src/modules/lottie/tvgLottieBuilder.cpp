@@ -1369,8 +1369,17 @@ void LottieBuilder::updateMasks(LottieLayer* layer, float frameNo)
 {
     if (layer->masks.empty()) return;
 
+    //A Set Matte already owns the mask slot of layer->scene; keep it on an inner scene so masks can be layered on top.
+    auto setMatte = false;
+    for (auto& fx : layer->effects) {
+        if (fx->enable && fx->type == LottieEffect::SetMatte && fx->status == LottieEffect::Status::Executed) {
+            setMatte = true;
+            break;
+        }
+    }
+
     //Introduce an intermediate scene for embracing matte + masking or precomp clipping + masking replaced by clipping
-    if (layer->matteTarget || layer->type == LottieLayer::Precomp) {
+    if (layer->matteTarget || layer->type == LottieLayer::Precomp || setMatte) {
         auto scene = Scene::gen();
         scene->add(layer->scene);
         layer->scene = scene;
@@ -1452,28 +1461,28 @@ void LottieBuilder::updateStrokeEffect(LottieLayer* layer, LottieFxStroke* effec
     shape->reset();
 
     //FIXME: all mask
-    if (effect->allMask(frameNo)) {
+    if (effect->allMask(frameNo, tween, exps)) {
         for (auto& p : layer->masks) {
             p->pathset(frameNo, to<ShapeImpl>(shape)->rs.path, nullptr, tween, exps);
         }
     //A specific mask
     } else {
-        auto idx = static_cast<uint32_t>(effect->mask(frameNo) - 1);
+        auto idx = static_cast<uint32_t>(effect->mask(frameNo, tween, exps) - 1);
         if (idx < 0 || idx >= layer->masks.count) return;
         layer->masks[idx]->pathset(frameNo, to<ShapeImpl>(shape)->rs.path, nullptr, tween, exps);
     }
 
     shape->transform(layer->cache.matrix);
-    shape->trimpath(effect->begin(frameNo) * 0.01f, effect->end(frameNo) * 0.01f);
-    shape->strokeFill(255, 255, 255, (int)(effect->opacity(frameNo) * 255.0f));
+    shape->trimpath(effect->begin(frameNo, tween, exps) * 0.01f, effect->end(frameNo, tween, exps) * 0.01f);
+    shape->strokeFill(255, 255, 255, (int)(effect->opacity(frameNo, tween, exps) * 255.0f));
     shape->strokeJoin(StrokeJoin::Round);
     shape->strokeCap(StrokeCap::Round);
 
-    auto size = effect->size(frameNo) * 2.0f;
+    auto size = effect->size(frameNo, tween, exps) * 2.0f;
     shape->strokeWidth(size);
 
     //fill the color to the layer shapes if any
-    auto color = effect->color(frameNo);
+    auto color = effect->color(frameNo, tween, exps);
     if (color.r != 255 || color.g != 255 || color.b != 255) {
         auto accessor = tvg::Accessor::gen();
         auto stroke = (layer->type == LottieLayer::Type::Shape) ? true : false;
@@ -1497,6 +1506,29 @@ void LottieBuilder::updateStrokeEffect(LottieLayer* layer, LottieFxStroke* effec
 }
 
 
+LottieEffect::Status LottieBuilder::updateCustomEffect(LottieLayer* layer, LottieFxCustom* effect, float frameNo)
+{
+    LottieFxCustom::BoxBlur blur;
+    LottieFxCustom::HueSaturation hs;
+    auto status = effect->classify(frameNo, tween, exps, &blur, &hs);
+    if (status != LottieEffect::Status::Executed) return status;
+
+    switch (effect->kind()) {
+        case LottieFxCustom::Kind::BoxBlur: {
+            layer->scene->add(SceneEffect::BoxBlur, (double)blur.radius, blur.iterations, blur.direction);
+            break;
+        }
+        case LottieFxCustom::Kind::HueSaturation: {
+            layer->scene->add(SceneEffect::HueSaturation, (double)hs.hue, (double)hs.saturation, (double)hs.lightness, hs.colorize,
+                              (double)hs.colorizeHue, (double)hs.colorizeSaturation, (double)hs.colorizeLightness);
+            break;
+        }
+        default: break;
+    }
+    return status;
+}
+
+
 void LottieBuilder::updateEffect(LottieLayer* layer, float frameNo, uint8_t quality)
 {
     constexpr float BLUR_TO_SIGMA = 0.3f;
@@ -1508,45 +1540,219 @@ void LottieBuilder::updateEffect(LottieLayer* layer, float frameNo, uint8_t qual
         switch (p->type) {
             case LottieEffect::Tint: {
                 auto effect = static_cast<LottieFxTint*>(p);
-                auto black = effect->black(frameNo);
-                auto white = effect->white(frameNo);
-                layer->scene->add(SceneEffect::Tint, black.r, black.g, black.b, white.r, white.g, white.b, (double)effect->intensity(frameNo));
+                auto black = effect->black(frameNo, tween, exps);
+                auto white = effect->white(frameNo, tween, exps);
+                layer->scene->add(SceneEffect::Tint, black.r, black.g, black.b, white.r, white.g, white.b, (double)effect->intensity(frameNo, tween, exps));
+                p->status = LottieEffect::Status::Executed;
                 break;
             }
             case LottieEffect::Fill: {
                 auto effect = static_cast<LottieFxFill*>(p);
-                auto color = effect->color(frameNo);
-                layer->scene->add(SceneEffect::Fill, color.r, color.g, color.b, (int)(255.0f * effect->opacity(frameNo)));
+                auto color = effect->color(frameNo, tween, exps);
+                layer->scene->add(SceneEffect::Fill, color.r, color.g, color.b, (int)(255.0f * effect->opacity(frameNo, tween, exps)));
+                p->status = LottieEffect::Status::Executed;
                 break;
             }
             case LottieEffect::Stroke: {
                 auto effect = static_cast<LottieFxStroke*>(p);
                 updateStrokeEffect(layer, effect, frameNo);
+                p->status = LottieEffect::Status::Executed;
                 break;
             }
             case LottieEffect::Tritone: {
                 auto effect = static_cast<LottieFxTritone*>(p);
-                auto dark = effect->dark(frameNo);
-                auto midtone = effect->midtone(frameNo);
-                auto bright = effect->bright(frameNo);
-                layer->scene->add(SceneEffect::Tritone, dark.r, dark.g, dark.b, midtone.r, midtone.g, midtone.b, bright.r, bright.g, bright.b, (int)effect->blend(frameNo));
+                auto dark = effect->dark(frameNo, tween, exps);
+                auto midtone = effect->midtone(frameNo, tween, exps);
+                auto bright = effect->bright(frameNo, tween, exps);
+                layer->scene->add(SceneEffect::Tritone, dark.r, dark.g, dark.b, midtone.r, midtone.g, midtone.b, bright.r, bright.g, bright.b, (int)effect->blend(frameNo, tween, exps));
+                p->status = LottieEffect::Status::Executed;
                 break;
             }
             case LottieEffect::DropShadow: {
                 auto effect = static_cast<LottieFxDropShadow*>(p);
-                auto color = effect->color(frameNo);
+                auto color = effect->color(frameNo, tween, exps);
                 //seems the opacity range in dropshadow is 0 ~ 256
-                layer->scene->add(SceneEffect::DropShadow, color.r, color.g, color.b, std::min(255, (int)effect->opacity(frameNo)), (double)effect->angle(frameNo), double(effect->distance(frameNo)), (double)(effect->blurness(frameNo) * BLUR_TO_SIGMA), quality);
+                layer->scene->add(SceneEffect::DropShadow, color.r, color.g, color.b, std::min(255, (int)effect->opacity(frameNo, tween, exps)), (double)effect->angle(frameNo, tween, exps), double(effect->distance(frameNo, tween, exps)), (double)(effect->blurness(frameNo, tween, exps) * BLUR_TO_SIGMA), quality);
+                p->status = LottieEffect::Status::Executed;
                 break;
             }
             case LottieEffect::GaussianBlur: {
                 auto effect = static_cast<LottieFxGaussianBlur*>(p);
-                layer->scene->add(SceneEffect::GaussianBlur, (double)(effect->blurness(frameNo) * BLUR_TO_SIGMA), effect->direction(frameNo) - 1, effect->wrap(frameNo), quality);
+                layer->scene->add(SceneEffect::GaussianBlur, (double)(effect->blurness(frameNo, tween, exps) * BLUR_TO_SIGMA), effect->direction(frameNo, tween, exps) - 1, effect->wrap(frameNo, tween, exps), quality);
+                p->status = LottieEffect::Status::Executed;
                 break;
             }
-            default: break;
+            case LottieEffect::Custom: {
+                p->status = updateCustomEffect(layer, static_cast<LottieFxCustom*>(p), frameNo);
+                break;
+            }
+            case LottieEffect::Puppet: {
+                auto puppet = static_cast<LottieFxPuppet*>(p);
+                switch (puppet->meshState()) {
+                    case LottieFxPuppet::MeshState::Empty: {
+                        //an empty mesh has nothing to deform; keep the layer untouched.
+                        p->status = LottieEffect::Status::NoOp;
+                        break;
+                    }
+                    case LottieFxPuppet::MeshState::Corrupt: {
+                        TVGERR("LOTTIE", "FreePin3 puppet data is corrupt at layer %d effect %d (topology:%d triangles:%d pin timing:%d). The layer is left untransformed.",
+                               layer->ix, p->ix, int(puppet->badTopology), int(puppet->badTriangles), int(puppet->badPinTime));
+                        p->status = LottieEffect::Status::Unsupported;
+                        break;
+                    }
+                    default: {
+                        TVGLOG("LOTTIE", "FreePin3 puppet deformation is not implemented at layer %d effect %d", layer->ix, p->ix);
+                        p->status = LottieEffect::Status::Unsupported;
+                        break;
+                    }
+                }
+                break;
+            }
+            case LottieEffect::SetMatte: break;  //handled by updateSetMatte() before the content is built
+            default: {
+                p->status = LottieEffect::Status::Unsupported;
+                break;
+            }
         }
     }
+}
+
+
+static bool _containsLayer(const Array<LottieLayer*>& list, LottieLayer* layer)
+{
+    for (uint32_t i = 0; i < list.count; ++i) {
+        if (list[i] == layer) return true;
+    }
+    return false;
+}
+
+
+bool LottieBuilder::updateSetMatte(LottieComposition* comp, float frameNo, LottieLayer* layer)
+{
+    auto hasSetMatte = false;
+    for (auto& p : layer->effects) {
+        if (p->enable && p->type == LottieEffect::SetMatte) {
+            hasSetMatte = true;
+            break;
+        }
+    }
+    if (!hasSetMatte) return true;
+
+    if (_containsLayer(setMatteCycle, layer)) {
+        for (auto& p : layer->effects) {
+            if (p->enable && p->type == LottieEffect::SetMatte) p->status = LottieEffect::Status::Unsupported;
+        }
+        return true;
+    }
+    if (_containsLayer(setMatteStack, layer)) {
+        //re-entered while its matte is still being resolved: mark the whole chain as cyclic.
+        for (uint32_t i = 0; i < setMatteStack.count; ++i) {
+            if (!_containsLayer(setMatteCycle, setMatteStack[i])) setMatteCycle.push(setMatteStack[i]);
+        }
+        if (!_containsLayer(setMatteCycle, layer)) setMatteCycle.push(layer);
+        for (auto& p : layer->effects) {
+            if (p->enable && p->type == LottieEffect::SetMatte) p->status = LottieEffect::Status::Unsupported;
+        }
+        TVGLOG("LOTTIE", "Set Matte: cyclic layer reference at layer %d", layer->ix);
+        return true;
+    }
+    setMatteStack.push(layer);
+
+    auto conflict = (layer->matteTarget != nullptr);
+    auto applied = false;
+    auto hidden = false;
+    auto root = layer->precomp ? layer->precomp : comp->root;
+
+    for (auto& p : layer->effects) {
+        if (!p->enable || p->type != LottieEffect::SetMatte) continue;
+        auto effect = static_cast<LottieFxSetMatte*>(p);
+
+        if (_containsLayer(setMatteCycle, layer)) {
+            p->status = LottieEffect::Status::Unsupported;
+            continue;
+        }
+        if (conflict) {
+            TVGLOG("LOTTIE", "Set Matte: cannot combine with a track matte at layer %d", layer->ix);
+            p->status = LottieEffect::Status::Unsupported;
+            continue;
+        }
+        if (applied) {
+            TVGLOG("LOTTIE", "Set Matte: multiple Set Matte effects on layer %d are not supported", layer->ix);
+            p->status = LottieEffect::Status::Unsupported;
+            continue;
+        }
+
+        LottieFxSetMatte::Values values;
+        if (effect->classify(frameNo, tween, exps, values) != LottieEffect::Status::Executed) {
+            p->status = LottieEffect::Status::Unsupported;
+            continue;
+        }
+
+        if (values.channel == LottieFxSetMatte::Full) {
+            p->status = LottieEffect::Status::Executed;
+            applied = true;
+            continue;
+        }
+        if (values.channel == LottieFxSetMatte::Off) {
+            p->status = LottieEffect::Status::Executed;
+            applied = true;
+            hidden = true;
+            continue;
+        }
+
+        auto source = root ? root->layerByIdx(static_cast<int16_t>(values.layer)) : nullptr;
+        if (!source) {
+            TVGLOG("LOTTIE", "Set Matte: source layer %d is not found in the same composition (layer %d)", values.layer, layer->ix);
+            p->status = LottieEffect::Status::Unsupported;
+            continue;
+        }
+        //a Set Matte chain must not recurse back into a layer that is already applying its own matte.
+        if (_containsLayer(setMatteStack, source)) {
+            for (uint32_t i = 0; i < setMatteStack.count; ++i) {
+                if (!_containsLayer(setMatteCycle, setMatteStack[i])) setMatteCycle.push(setMatteStack[i]);
+            }
+            if (!_containsLayer(setMatteCycle, source)) setMatteCycle.push(source);
+            TVGLOG("LOTTIE", "Set Matte: cyclic source layer %d at layer %d", values.layer, layer->ix);
+            p->status = LottieEffect::Status::Unsupported;
+            continue;
+        }
+
+        updateLayer(comp, nullptr, source, frameNo);
+
+        if (_containsLayer(setMatteCycle, layer)) {
+            p->status = LottieEffect::Status::Unsupported;
+            continue;
+        }
+
+        if (!source->scene) {
+            //an inactive or hidden source produces no matte: inverted reveals everything, otherwise nothing survives.
+            p->status = LottieEffect::Status::Executed;
+            applied = true;
+            if (!values.invert) hidden = true;
+            continue;
+        }
+
+        MaskMethod method;
+        if (values.channel == LottieFxSetMatte::Alpha) method = values.invert ? MaskMethod::InvAlpha : MaskMethod::Alpha;
+        else method = values.invert ? MaskMethod::InvLuma : MaskMethod::Luma;
+
+        if (layer->scene->mask(source->scene, method) != Result::Success) {
+            TVGLOG("LOTTIE", "Set Matte: failed to apply the matte at layer %d", layer->ix);
+            p->status = LottieEffect::Status::Unsupported;
+            continue;
+        }
+        p->status = LottieEffect::Status::Executed;
+        applied = true;
+    }
+
+    setMatteStack.pop();
+
+    if (hidden) {
+        Paint::rel(layer->scene);
+        layer->scene = nullptr;
+        return false;
+    }
+    return true;
 }
 
 
@@ -1587,6 +1793,7 @@ void LottieBuilder::updateLayer(LottieComposition* comp, Scene* scene, LottieLay
     layer->scene->transform(layer->cache.matrix);
 
     if (!updateMatte(comp, frameNo, layer)) return;
+    if (!updateSetMatte(comp, frameNo, layer)) return;
 
     layer->scene->blend(layer->blendMethod);
 
@@ -1621,15 +1828,14 @@ void LottieBuilder::updateLayer(LottieComposition* comp, Scene* scene, LottieLay
 
     updateMasks(layer, frameNo);
 
+    updateEffect(layer, frameNo, comp->quality);
+
     if (!layer->hidden && layer->type != LottieLayer::Null) {
         for (auto fx : layer->effects) {
-            if (!fx->enable) continue;
-            if (fx->type == LottieEffect::Unsupported ||
-                (fx->type == LottieEffect::Custom && static_cast<LottieFxCustom*>(fx)->unsupported(frameNo)))
+            if (fx->enable && fx->status == LottieEffect::Status::Unsupported)
                 comp->report(LottieComposition::Issue::UnsupportedEffect, layer, fx->ix, fx->rawType);
         }
     }
-    updateEffect(layer, frameNo, comp->quality);
 
     if (scene) scene->add(layer->scene);
 }
@@ -1795,6 +2001,8 @@ bool LottieBuilder::update(LottieComposition* comp, float frameNo)
     comp->issueCount = 0;
     comp->requestedFrame = frameNo;
     comp->remaining = 16384;
+    setMatteStack.clear();
+    setMatteCycle.clear();
     comp->clamp(frameNo);
 
     if (tween.active) comp->clamp(tween.to);

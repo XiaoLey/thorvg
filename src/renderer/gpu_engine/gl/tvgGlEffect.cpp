@@ -328,6 +328,125 @@ void GlEffect::update(RenderEffectTritone* effect, const Matrix& transform)
 }
 
 
+struct alignas(16) GlBoxBlur
+{
+    float radius;
+    float frac;
+    float invWeight;
+    float padding;
+};
+
+
+void GlEffect::update(RenderEffectBoxBlur* effect, const Matrix& transform)
+{
+    const auto scale = std::sqrt(transform.e11 * transform.e11 + transform.e12 * transform.e12);
+    auto radius = effect->radius * scale;
+    if (!(radius > 0.0f) || !std::isfinite(radius)) {
+        effect->valid = false;
+        return;
+    }
+
+    constexpr float MAX_RADIUS = 1.0e7f;
+    radius = std::min(radius, MAX_RADIUS);
+
+    auto blur = static_cast<GlBoxBlur*>(effect->rd);
+    if (!blur) blur = tvg::malloc<GlBoxBlur>(sizeof(GlBoxBlur));
+    auto r = std::floor(radius);
+    blur->radius = r;
+    blur->frac = radius - r;
+    blur->invWeight = 1.0f / (2.0f * r + 1.0f + 2.0f * blur->frac);
+    blur->padding = 0.0f;
+    effect->rd = blur;
+    effect->valid = true;
+}
+
+
+bool GlEffect::region(RenderEffectBoxBlur* effect)
+{
+    auto blur = static_cast<const GlBoxBlur*>(effect->rd);
+    if (!blur || !effect->valid) return false;
+
+    auto support = double(blur->radius) + (blur->frac > 0.0f ? 1.0 : 0.0);
+    auto extend = support * effect->iterations;
+    auto extra = int32_t(std::min(extend, double(INT32_MAX / 2)));
+    if (effect->direction != 2) {
+        effect->extend.xMin = -extra;
+        effect->extend.xMax = extra;
+    }
+    if (effect->direction != 1) {
+        effect->extend.yMin = -extra;
+        effect->extend.yMax = extra;
+    }
+    return true;
+}
+
+
+GlRenderTask* GlEffect::render(RenderEffectBoxBlur* effect, GlRenderTarget* dstFbo, Array<GlRenderTargetPool*>& blendPool, const RenderRegion& vp, uint32_t voffset, uint32_t ioffset)
+{
+    if (!pBoxBlurH) pBoxBlurH = new GlProgram(EFFECT_VERTEX, EFFECT_BOXBLUR_HORIZONTAL);
+    if (!pBoxBlurV) pBoxBlurV = new GlProgram(EFFECT_VERTEX, EFFECT_BOXBLUR_VERTICAL);
+
+    auto dstCopyFbo0 = blendPool[0]->getRenderTarget(vp);
+    auto dstCopyFbo1 = blendPool[1]->getRenderTarget(vp);
+
+    float viewport[4]{0.0f, 0.0f, (float)vp.sw(), (float)vp.sh()};
+    auto paramsOffset = gpuBuffer->push(effect->rd, sizeof(GlBoxBlur), true);
+    auto viewportOffset = gpuBuffer->push(viewport, sizeof(viewport), true);
+
+    auto task = new GlBoxBlurTask(dstFbo, dstCopyFbo0, dstCopyFbo1);
+    task->setViewport({0, 0, vp.sw(), vp.sh()});
+
+    auto horizontal = effect->direction != 2;
+    auto vertical = effect->direction != 1;
+    uint32_t pass = 0;
+    auto addPass = [&](GlProgram* program) {
+        auto child = new GlRenderTask(program);
+        child->addBindResource(GlBindingResource{0, GlShaderUniformBlock::BoxBlur, gpuBuffer->getBufferId(), paramsOffset, sizeof(GlBoxBlur)});
+        child->addBindResource(GlBindingResource{1, GlShaderUniformBlock::Viewport, gpuBuffer->getBufferId(), viewportOffset, sizeof(viewport)});
+        auto source = ((pass & 1) == 0) ? dstCopyFbo0 : dstCopyFbo1;
+        child->addBindResource(GlBindingResource{0, source->colorTex, GlShaderUniform::SourceTexture});
+        child->addVertexLayout(GlVertexLayout{0, 2, 2 * sizeof(float), voffset, GL_FLOAT, GL_FALSE, gpuBuffer->getBufferId()});
+        child->setDrawRange(ioffset, 6);
+        child->setViewport({0, 0, vp.sw(), vp.sh()});
+        task->tasks.push(child);
+        ++pass;
+    };
+
+    for (int i = 0; i < effect->iterations; ++i) {
+        if (horizontal) addPass(pBoxBlurH);
+        if (vertical) addPass(pBoxBlurV);
+    }
+
+    return task;
+}
+
+
+void GlEffect::update(RenderEffectHueSaturation* effect, const Matrix& transform)
+{
+    if (!effect->colorize && tvg::zero(effect->hue) && tvg::zero(effect->saturation) && tvg::zero(effect->lightness)) {
+        effect->valid = false;
+        return;
+    }
+
+    auto params = (GlEffectParams*)effect->rd;
+    if (!params) params = tvg::malloc<GlEffectParams>(sizeof(GlEffectParams));
+    params->params[0] = effect->hue;
+    params->params[1] = effect->saturation;
+    params->params[2] = effect->lightness;
+    params->params[3] = effect->colorize ? 1.0f : 0.0f;
+    params->params[4] = effect->colorizeHue;
+    params->params[5] = effect->colorizeSaturation;
+    params->params[6] = effect->colorizeLightness;
+    params->params[7] = 0.0f;
+    params->params[8] = 0.0f;
+    params->params[9] = 0.0f;
+    params->params[10] = 0.0f;
+    params->params[11] = 0.0f;
+    effect->rd = params;
+    effect->valid = true;
+}
+
+
 GlRenderTask* GlEffect::render(RenderEffect* effect, GlRenderTarget* dstFbo, Array<GlRenderTargetPool*>& blendPool, const RenderRegion& vp, uint32_t voffset, uint32_t ioffset)
 {
     //common color replacement effects
@@ -341,6 +460,9 @@ GlRenderTask* GlEffect::render(RenderEffect* effect, GlRenderTarget* dstFbo, Arr
     } else if (effect->type == SceneEffect::Tritone) {
         if (!pTritone) pTritone = new GlProgram(EFFECT_VERTEX, EFFECT_TRITONE);
         program = pTritone;
+    } else if (effect->type == SceneEffect::HueSaturation) {
+        if (!pHueSaturation) pHueSaturation = new GlProgram(EFFECT_VERTEX, EFFECT_HUESATURATION);
+        program = pHueSaturation;
     } else return nullptr;
 
     // get current and intermediate framebuffers
@@ -373,6 +495,8 @@ void GlEffect::update(RenderEffect* effect, const Matrix& transform)
         case SceneEffect::Fill: update(static_cast<RenderEffectFill*>(effect), transform); break;
         case SceneEffect::Tint: update(static_cast<RenderEffectTint*>(effect), transform); break;
         case SceneEffect::Tritone: update(static_cast<RenderEffectTritone*>(effect), transform); break;
+        case SceneEffect::BoxBlur: update(static_cast<RenderEffectBoxBlur*>(effect), transform); break;
+        case SceneEffect::HueSaturation: update(static_cast<RenderEffectHueSaturation*>(effect), transform); break;
         default: break;
     }
 }
@@ -384,6 +508,7 @@ bool GlEffect::region(RenderEffect* effect)
         case SceneEffect::MotionBlur: return region(static_cast<RenderEffectMotionBlur*>(effect));
         case SceneEffect::GaussianBlur: return region(static_cast<RenderEffectGaussianBlur*>(effect));
         case SceneEffect::DropShadow : return region(static_cast<RenderEffectDropShadow*>(effect));
+        case SceneEffect::BoxBlur: return region(static_cast<RenderEffectBoxBlur*>(effect));
         default: return false;
     }
 }
@@ -407,6 +532,8 @@ bool GlEffect::render(RenderEffect* effect, GlRenderPass* pass, Array<GlRenderTa
         output = render(static_cast<RenderEffectGaussianBlur*>(effect), pass->fbo, blendPool, vp, voffset, ioffset);
     } else if (effect->type == SceneEffect::DropShadow) {
         output = render(static_cast<RenderEffectDropShadow*>(effect), pass->fbo, blendPool, vp, voffset, ioffset);
+    } else if (effect->type == SceneEffect::BoxBlur) {
+        output = render(static_cast<RenderEffectBoxBlur*>(effect), pass->fbo, blendPool, vp, voffset, ioffset);
     } else {
         output = render(effect, pass->fbo, blendPool, vp, voffset, ioffset);
     }
@@ -432,4 +559,7 @@ GlEffect::~GlEffect()
     delete(pFill);
     delete(pTint);
     delete(pTritone);
+    delete(pBoxBlurH);
+    delete(pBoxBlurV);
+    delete(pHueSaturation);
 }

@@ -46,6 +46,8 @@ bool LottieLoader::prepare()
     {
         ScopedLock lock(key);
         comp = parser.comp;
+        comp->staticColorFallback = colorFallback;
+        comp->staticColorUsed = false;
         comp->cancelled = &cancelled;
     }
     if (parser.slots) {
@@ -547,4 +549,28 @@ void LottieLoader::volume(float value)
 float LottieLoader::volume()
 {
     return builder.volume;
+}
+
+
+Result LottieLoader::staticColorFallback(bool enable)
+{
+    //Wait for a pending prepare/build so the flag is published without racing the worker task.
+    sync();
+
+    colorFallback = enable;
+    if (!comp) return Result::InsufficientCondition;
+    auto changed = comp->staticColorFallback != enable;
+    if (changed) {
+        comp->staticColorUsed = false;
+        build = true;  //re-evaluate the current frame with the new mode
+    }
+    comp->staticColorFallback = enable;
+    return Result::Success;
+}
+
+
+bool LottieLoader::staticColorUsed()
+{
+    sync();
+    return comp && comp->staticColorUsed;
 }

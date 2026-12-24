@@ -667,6 +667,48 @@ struct RenderEffectTritone : RenderEffect
     }
 };
 
+struct RenderEffectBoxBlur : RenderEffect
+{
+    float radius;
+    uint8_t iterations;
+    uint8_t direction; //0: both, 1: horizontal, 2: vertical
+
+    static RenderEffectBoxBlur* gen(va_list& args)
+    {
+        auto inst = new RenderEffectBoxBlur;
+        inst->radius = std::max((float)va_arg(args, double), 0.0f);
+        inst->iterations = tvg::clamp(va_arg(args, int), 1, 50);
+        inst->direction = tvg::clamp(va_arg(args, int), 0, 2);
+        inst->type = SceneEffect::BoxBlur;
+        return inst;
+    }
+};
+
+struct RenderEffectHueSaturation : RenderEffect
+{
+    float hue;
+    float saturation;
+    float lightness;
+    float colorizeHue;
+    float colorizeSaturation;
+    float colorizeLightness;
+    uint8_t colorize;
+
+    static RenderEffectHueSaturation* gen(va_list& args)
+    {
+        auto inst = new RenderEffectHueSaturation;
+        inst->hue = (float)va_arg(args, double);
+        inst->saturation = (float)va_arg(args, double);
+        inst->lightness = (float)va_arg(args, double);
+        inst->colorize = va_arg(args, int) != 0;
+        inst->colorizeHue = (float)va_arg(args, double);
+        inst->colorizeSaturation = (float)va_arg(args, double);
+        inst->colorizeLightness = (float)va_arg(args, double);
+        inst->type = SceneEffect::HueSaturation;
+        return inst;
+    }
+};
+
 struct RenderMethod
 {
 private:

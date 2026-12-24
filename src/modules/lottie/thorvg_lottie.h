@@ -298,6 +298,30 @@ struct TVG_API LottieAnimation final : Animation
     static bool expressions() noexcept;
 
     /**
+     * @brief Enables or disables the static color fallback for missing color controllers.
+     *
+     * When enabled, a static (non-keyframed) color property whose whole expression is a
+     * direct fetch from a color control in a non-existent composition keeps its local
+     * static RGB value instead of failing with a missing-member diagnostic.
+     *
+     * @param[in] enable Pass @c true to opt in to the fallback.
+     *
+     * @retval Result::InsufficientCondition If the animation is not loaded.
+     *
+     * @note Experimental API
+     */
+    Result staticColorFallback(bool enable) noexcept;
+
+    /**
+     * @brief Checks whether the static color fallback was actually used.
+     *
+     * @return @c true if a static color fallback was used during evaluation, otherwise @c false.
+     *
+     * @note Experimental API
+     */
+    bool staticColorUsed() const noexcept;
+
+    /**
      * @brief Creates a new LottieAnimation object.
      *
      * @return A new LottieAnimation object.

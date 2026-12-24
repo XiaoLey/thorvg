@@ -25,6 +25,7 @@
 #include "tvgLottieModel.h"
 #include "tvgLottieParser.h"
 #include "tvgLottieExpressions.h"
+#include <cmath>
 
 
 /************************************************************************/
@@ -65,7 +66,9 @@ LottieEffect* LottieParser::getEffect(int type)
         case LottieEffect::Stroke: return new LottieFxStroke;
         case LottieEffect::Tritone: return new LottieFxTritone;
         case LottieEffect::DropShadow: return new LottieFxDropShadow;
+        case LottieEffect::SetMatte: return new LottieFxSetMatte;
         case LottieEffect::GaussianBlur: return new LottieFxGaussianBlur;
+        case LottieEffect::Puppet: return new LottieFxPuppet;
         default: return nullptr;
     }
 }
@@ -1397,7 +1400,7 @@ static int _objectInt(const char* afterBrace, const char* field, int fallback)
 }
 
 
-bool LottieParser::parseEffect(LottieEffect* effect, void(LottieParser::*func)(LottieEffect*, int))
+bool LottieParser::parseEffect(LottieEffect* effect, LottieProperty*(LottieParser::*func)(LottieEffect*, int))
 {
     //custom effect expects dynamic property allocations
     auto custom = (effect->type == LottieEffect::Custom) ? true : false;
@@ -1413,17 +1416,29 @@ bool LottieParser::parseEffect(LottieEffect* effect, void(LottieParser::*func)(L
             if (property->property) property->property->ix = uint8_t(std::min<unsigned>(idx, 255));
         }
         enterObject();
+        LottieProperty* target = nullptr;
+        char* expression = nullptr;
         while (auto key = nextObjectKey()) {
             if (KEY_AS("v") && (!custom || property)) {
                 if (peekType() == kObjectType) {
                     enterObject();
                     while (auto key = nextObjectKey()) {
-                        if (KEY_AS("k")) (this->*func)(effect, slot);
-                        else if (property && KEY_AS("x") && expressions && state == kHasString)
-                            getExpression(getStringCopy(), comp, context.layer, context.layer, property->property);
+                        if (KEY_AS("k")) target = (this->*func)(effect, slot);
+                        else if (KEY_AS("x") && expressions && state == kHasString) {
+                            if (!custom || property) {
+                                tvg::free(expression);
+                                expression = getStringCopy();
+                            } else skip();
+                        }
                         else skip();
                     }
-                } else (this->*func)(effect, slot);
+                } else target = (this->*func)(effect, slot);
+            }
+            else if (KEY_AS("x") && expressions && state == kHasString) {
+                if (!custom || property) {
+                    tvg::free(expression);
+                    expression = getStringCopy();
+                } else skip();
             }
             else if (property && KEY_AS("ix")) {
                 property->index = getInt();
@@ -1441,17 +1456,22 @@ bool LottieParser::parseEffect(LottieEffect* effect, void(LottieParser::*func)(L
             }
             else skip();
         }
+        if (expression) {
+            auto targetProp = custom ? (property ? property->property : nullptr) : target;
+            if (targetProp) getExpression(expression, comp, context.layer, context.layer, targetProp);
+            else tvg::free(expression);
+        }
     }
     return true;
 }
 
 
-void LottieParser::parseCustom(LottieEffect* effect, int idx)
+LottieProperty* LottieParser::parseCustom(LottieEffect* effect, int idx)
 {
     if ((uint32_t)idx >= static_cast<LottieFxCustom*>(effect)->props.count) {
         TVGERR("LOTTIE", "Parsing error in Custom effect!");
         skip();
-        return;
+        return nullptr;
     }
 
     auto prop = static_cast<LottieFxCustom*>(effect)->props[idx].property;
@@ -1472,80 +1492,389 @@ void LottieParser::parseCustom(LottieEffect* effect, int idx)
         default: {
             TVGLOG("LOTTIE", "Missing Property Type? = %d", (int) prop->type);
             skip();
+            return nullptr;
+        }
+    }
+    return prop;
+}
+
+
+LottieProperty* LottieParser::parseTint(LottieEffect* effect, int idx)
+{
+    auto tint = static_cast<LottieFxTint*>(effect);
+
+    if (idx == 0) { parsePropertyInternal(tint->black); return &tint->black; }
+    else if (idx == 1) { parsePropertyInternal(tint->white); return &tint->white; }
+    else if (idx == 2) { parsePropertyInternal(tint->intensity); return &tint->intensity; }
+    skip();
+    return nullptr;
+}
+
+
+LottieProperty* LottieParser::parseTritone(LottieEffect* effect, int idx)
+{
+    auto tritone = static_cast<LottieFxTritone*>(effect);
+
+    if (idx == 0) { parsePropertyInternal(tritone->bright); return &tritone->bright; }
+    else if (idx == 1) { parsePropertyInternal(tritone->midtone); return &tritone->midtone; }
+    else if (idx == 2) { parsePropertyInternal(tritone->dark); return &tritone->dark; }
+    else if (idx == 3) { parsePropertyInternal(tritone->blend); return &tritone->blend; }
+    skip();
+    return nullptr;
+}
+
+
+LottieProperty* LottieParser::parseFill(LottieEffect* effect, int idx)
+{
+    auto fill = static_cast<LottieFxFill*>(effect);
+
+    if (idx == 2) { parsePropertyInternal(fill->color); return &fill->color; }
+    else if (idx == 6) { parsePropertyInternal(fill->opacity); return &fill->opacity; }
+    skip();
+    return nullptr;
+}
+
+
+LottieProperty* LottieParser::parseGaussianBlur(LottieEffect* effect, int idx)
+{
+    auto blur = static_cast<LottieFxGaussianBlur*>(effect);
+
+    if (idx == 0) { parsePropertyInternal(blur->blurness); return &blur->blurness; }
+    else if (idx == 1) { parsePropertyInternal(blur->direction); return &blur->direction; }
+    else if (idx == 2) { parsePropertyInternal(blur->wrap); return &blur->wrap; }
+    skip();
+    return nullptr;
+}
+
+
+LottieProperty* LottieParser::parseDropShadow(LottieEffect* effect, int idx)
+{
+    auto shadow = static_cast<LottieFxDropShadow*>(effect);
+
+    if (idx == 0) { parsePropertyInternal(shadow->color); return &shadow->color; }
+    else if (idx == 1) { parsePropertyInternal(shadow->opacity); return &shadow->opacity; }
+    else if (idx == 2) { parsePropertyInternal(shadow->angle); return &shadow->angle; }
+    else if (idx == 3) { parsePropertyInternal(shadow->distance); return &shadow->distance; }
+    else if (idx == 4) { parsePropertyInternal(shadow->blurness); return &shadow->blurness; }
+    skip();
+    return nullptr;
+}
+
+
+LottieProperty* LottieParser::parseStroke(LottieEffect* effect, int idx)
+{
+    auto stroke = static_cast<LottieFxStroke*>(effect);
+
+    if (idx == 0) { parsePropertyInternal(stroke->mask); return &stroke->mask; }
+    else if (idx == 1) { parsePropertyInternal(stroke->allMask); return &stroke->allMask; }
+    else if (idx == 3) { parsePropertyInternal(stroke->color); return &stroke->color; }
+    else if (idx == 4) { parsePropertyInternal(stroke->size); return &stroke->size; }
+    else if (idx == 6) { parsePropertyInternal(stroke->opacity); return &stroke->opacity; }
+    else if (idx == 7) { parsePropertyInternal(stroke->begin); return &stroke->begin; }
+    else if (idx == 8) { parsePropertyInternal(stroke->end); return &stroke->end; }
+    skip();
+    return nullptr;
+}
+
+
+LottieProperty* LottieParser::parseSetMatte(LottieEffect* effect, int idx)
+{
+    auto matte = static_cast<LottieFxSetMatte*>(effect);
+
+    if (idx == 0) { parsePropertyInternal(matte->layer); return &matte->layer; }
+    else if (idx == 1) { parsePropertyInternal(matte->channel); return &matte->channel; }
+    else if (idx == 2) { parsePropertyInternal(matte->invert); return &matte->invert; }
+    else if (idx == 3) { parsePropertyInternal(matte->sizePolicy); return &matte->sizePolicy; }
+    else if (idx == 4) { parsePropertyInternal(matte->composite); return &matte->composite; }
+    else if (idx == 5) { parsePropertyInternal(matte->premultiply); return &matte->premultiply; }
+    skip();
+    return nullptr;
+}
+
+
+void LottieParser::parsePuppet(LottieFxPuppet* puppet)
+{
+    enterArray();
+    uint32_t index = 0;
+    while (nextArrayValue()) {
+        ++index;
+        if (state != kEnteringObject) {
+            skip();
+            continue;
+        }
+        enterObject();
+        //The ARAP group is the 4th parameter regardless of the JSON key order.
+        if (index == 4) {
+            while (auto key = nextObjectKey()) {
+                if (KEY_AS("ef")) parsePuppetArap(puppet);
+                else skip();
+            }
+        } else {
+            while (nextObjectKey()) skip();
         }
     }
 }
 
 
-void LottieParser::parseTint(LottieEffect* effect, int idx)
+void LottieParser::parsePuppetArap(LottieFxPuppet* puppet)
 {
-    auto tint = static_cast<LottieFxTint*>(effect);
-
-    if (idx == 0) parsePropertyInternal(tint->black);
-    else if (idx == 1) parsePropertyInternal(tint->white);
-    else if (idx == 2) parsePropertyInternal(tint->intensity);
-    else skip();
+    enterArray();
+    uint32_t index = 0;
+    while (nextArrayValue()) {
+        ++index;
+        if (state != kEnteringObject) {
+            skip();
+            continue;
+        }
+        enterObject();
+        //The mesh group is the 2nd parameter inside the ARAP group.
+        if (index == 2) {
+            while (auto key = nextObjectKey()) {
+                if (KEY_AS("ef")) parsePuppetMeshGroup(puppet);
+                else skip();
+            }
+        } else {
+            while (nextObjectKey()) skip();
+        }
+    }
 }
 
 
-void LottieParser::parseTritone(LottieEffect* effect, int idx)
+void LottieParser::parsePuppetMeshGroup(LottieFxPuppet* puppet)
 {
-    auto tritone = static_cast<LottieFxTritone*>(effect);
-
-    if (idx == 0) parsePropertyInternal(tritone->bright);
-    else if (idx == 1) parsePropertyInternal(tritone->midtone);
-    else if (idx == 2) parsePropertyInternal(tritone->dark);
-    else if (idx == 3) parsePropertyInternal(tritone->blend);
-    else skip();
+    enterArray();
+    while (nextArrayValue()) {
+        if (state != kEnteringObject) {
+            skip();
+            continue;
+        }
+        enterObject();
+        bool topology = false;
+        bool triangles = false;
+        ++puppet->meshAtoms;
+        while (auto key = nextObjectKey()) {
+            if (KEY_AS("ef")) parsePuppetMeshAtom(puppet, topology, triangles);
+            else skip();
+        }
+        if (!topology) {
+            puppet->badTopology = true;
+            puppet->corrupt = true;
+        }
+        if (!triangles) {
+            puppet->badTriangles = true;
+            puppet->corrupt = true;
+        }
+        if (topology && triangles) ++puppet->validAtoms;
+    }
 }
 
 
-void LottieParser::parseFill(LottieEffect* effect, int idx)
+void LottieParser::parsePuppetMeshAtom(LottieFxPuppet* puppet, bool& topology, bool& triangles)
 {
-    auto fill = static_cast<LottieFxFill*>(effect);
-
-    if (idx == 2) parsePropertyInternal(fill->color);
-    else if (idx == 6) parsePropertyInternal(fill->opacity);
-    else skip();
+    enterArray();
+    uint32_t index = 0;
+    while (nextArrayValue()) {
+        ++index;
+        if (state != kEnteringObject) {
+            skip();
+            continue;
+        }
+        enterObject();
+        while (auto key = nextObjectKey()) {
+            if (index == 1 && KEY_AS("v")) {
+                if (consumePuppetTopology()) topology = true;
+            } else if (index == 2 && KEY_AS("v")) {
+                float count = 0.0f;
+                if (consumePuppetNumber(count) && std::isfinite(count) && count > 0.0f) triangles = true;
+            } else if (index == 5 && KEY_AS("ef")) parsePuppetPosPins(puppet);
+            else skip();
+        }
+    }
 }
 
 
-void LottieParser::parseGaussianBlur(LottieEffect* effect, int idx)
+void LottieParser::parsePuppetPosPins(LottieFxPuppet* puppet)
 {
-    auto blur = static_cast<LottieFxGaussianBlur*>(effect);
-
-    if (idx == 0) parsePropertyInternal(blur->blurness);
-    else if (idx == 1) parsePropertyInternal(blur->direction);
-    else if (idx == 2) parsePropertyInternal(blur->wrap);
-    else skip();
+    enterArray();
+    while (nextArrayValue()) {
+        if (state != kEnteringObject) {
+            skip();
+            continue;
+        }
+        enterObject();
+        while (auto key = nextObjectKey()) {
+            if (KEY_AS("ef")) parsePuppetPinAtom(puppet);
+            else skip();
+        }
+    }
 }
 
 
-void LottieParser::parseDropShadow(LottieEffect* effect, int idx)
+void LottieParser::parsePuppetPinAtom(LottieFxPuppet* puppet)
 {
-    auto shadow = static_cast<LottieFxDropShadow*>(effect);
+    auto hasPosition = false;
+    auto validPosition = false;
 
-    if (idx == 0) parsePropertyInternal(shadow->color);
-    else if (idx == 1) parsePropertyInternal(shadow->opacity);
-    else if (idx == 2) parsePropertyInternal(shadow->angle);
-    else if (idx == 3) parsePropertyInternal(shadow->distance);
-    else if (idx == 4) parsePropertyInternal(shadow->blurness);
-    else skip();
+    ++puppet->posPins;
+    enterArray();
+    uint32_t index = 0;
+    while (nextArrayValue()) {
+        ++index;
+        if (state != kEnteringObject) {
+            skip();
+            continue;
+        }
+        enterObject();
+        while (auto key = nextObjectKey()) {
+            //The pin Position is the 4th parameter of a PosPin Atom.
+            if (index == 4 && KEY_AS("v")) {
+                hasPosition = true;
+                if (consumePuppetPosition()) validPosition = true;
+            } else skip();
+        }
+    }
+    if (!hasPosition || !validPosition) {
+        puppet->badPinTime = true;
+        puppet->corrupt = true;
+    }
 }
 
 
-void LottieParser::parseStroke(LottieEffect* effect, int idx)
+bool LottieParser::consumePuppetArrayNonEmpty()
 {
-    auto stroke = static_cast<LottieFxStroke*>(effect);
+    enterArray();
+    auto nonEmpty = false;
+    while (nextArrayValue()) {
+        nonEmpty = true;
+        skip();
+    }
+    return nonEmpty;
+}
 
-    if (idx == 0) parsePropertyInternal(stroke->mask);
-    else if (idx == 1) parsePropertyInternal(stroke->allMask);
-    else if (idx == 3) parsePropertyInternal(stroke->color);
-    else if (idx == 4) parsePropertyInternal(stroke->size);
-    else if (idx == 6) parsePropertyInternal(stroke->opacity);
-    else if (idx == 7) parsePropertyInternal(stroke->begin);
-    else if (idx == 8) parsePropertyInternal(stroke->end);
-    else skip();
+
+bool LottieParser::consumePuppetTopology()
+{
+    if (peekType() == kArrayType) return consumePuppetArrayNonEmpty();
+    if (peekType() == kObjectType) {
+        enterObject();
+        auto valid = false;
+        while (auto key = nextObjectKey()) {
+            if (KEY_AS("k") && peekType() == kArrayType) valid = consumePuppetArrayNonEmpty();
+            else skip();
+        }
+        return valid;
+    }
+    skip();
+    return false;
+}
+
+
+bool LottieParser::consumePuppetNumber(float& out)
+{
+    if (peekType() == kNumberType) {
+        out = getFloat();
+        return true;
+    }
+    if (peekType() == kArrayType) {
+        enterArray();
+        auto valid = false;
+        if (nextArrayValue()) {
+            if (peekType() == kNumberType) {
+                out = getFloat();
+                valid = true;
+            } else skip();
+        }
+        while (nextArrayValue()) skip();
+        return valid;
+    }
+    if (peekType() == kObjectType) {
+        enterObject();
+        auto valid = false;
+        while (auto key = nextObjectKey()) {
+            if (KEY_AS("k")) valid = consumePuppetNumber(out);
+            else skip();
+        }
+        return valid;
+    }
+    skip();
+    return false;
+}
+
+
+bool LottieParser::consumePuppetPositionArray()
+{
+    if (peekType() != kArrayType) {
+        skip();
+        return false;
+    }
+
+    enterArray();
+    if (!nextArrayValue()) return false;
+
+    auto valid = true;
+    if (peekType() == kObjectType) {
+        //keyframe times must exist, be numeric and strictly increase.
+        auto hasPrev = false;
+        auto prev = 0.0f;
+        do {
+            if (peekType() != kObjectType) {
+                valid = false;
+                skip();
+                continue;
+            }
+            enterObject();
+            auto hasTime = false;
+            auto time = 0.0f;
+            while (auto key = nextObjectKey()) {
+                if (KEY_AS("t")) {
+                    if (peekType() == kNumberType) {
+                        time = getFloat();
+                        hasTime = true;
+                    } else {
+                        valid = false;
+                        skip();
+                    }
+                } else skip();
+            }
+            if (!hasTime || !std::isfinite(time)) valid = false;
+            else {
+                if (hasPrev && !(time > prev)) valid = false;
+                prev = time;
+                hasPrev = true;
+            }
+        } while (nextArrayValue());
+        return valid;
+    }
+
+    //static coordinate array
+    do {
+        if (peekType() == kNumberType) getFloat();
+        else {
+            valid = false;
+            skip();
+        }
+    } while (nextArrayValue());
+    return valid;
+}
+
+
+bool LottieParser::consumePuppetPosition()
+{
+    if (peekType() == kArrayType) return consumePuppetPositionArray();
+    if (peekType() == kObjectType) {
+        enterObject();
+        auto hasValue = false;
+        auto valid = false;
+        while (auto key = nextObjectKey()) {
+            if (KEY_AS("k")) {
+                hasValue = true;
+                valid = consumePuppetPositionArray();
+            } else skip();
+        }
+        return hasValue && valid;
+    }
+    skip();
+    return false;
 }
 
 
@@ -1558,7 +1887,12 @@ bool LottieParser::parseEffect(LottieEffect* effect)
         case LottieEffect::Stroke: return parseEffect(effect, &LottieParser::parseStroke);
         case LottieEffect::Tritone: return parseEffect(effect, &LottieParser::parseTritone);
         case LottieEffect::DropShadow: return parseEffect(effect, &LottieParser::parseDropShadow);
+        case LottieEffect::SetMatte: return parseEffect(effect, &LottieParser::parseSetMatte);
         case LottieEffect::GaussianBlur: return parseEffect(effect, &LottieParser::parseGaussianBlur);
+        case LottieEffect::Puppet: {
+            parsePuppet(static_cast<LottieFxPuppet*>(effect));
+            return true;
+        }
         default: return false;
     }
 }

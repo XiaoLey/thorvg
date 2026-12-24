@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include "thorvg_lottie.h"
 #include "tvgCommon.h"
 #include "tvgStr.h"
@@ -92,7 +93,8 @@ struct LottieStroke
 
 struct LottieEffect
 {
-    enum Type : uint8_t {Unsupported = 0, Custom = 5, Tint = 20, Fill, Stroke, Tritone, DropShadow = 25, GaussianBlur = 29};
+    enum Type : uint8_t {Unsupported = 0, Custom = 5, Tint = 20, Fill, Stroke, Tritone, DropShadow = 25, SetMatte = 28, GaussianBlur = 29, Puppet = 34};
+    enum class Status : uint8_t {None, NoOp, Executed, Unsupported};
 
     LottieEffect(Type type) : type(type) {}
     virtual ~LottieEffect()
@@ -108,8 +110,50 @@ struct LottieEffect
     int32_t ix = -1;
     int32_t rawType = -1;
     Type type;
+    Status status = Status::None;  //classification of the effect for the current frame
     bool enable = true;
 };
+
+
+enum class LottiePropRead : uint8_t {Missing, Ok, Invalid};
+
+static inline LottiePropRead _lottieReadFloat(LottieProperty* prop, float frame, LottieTween& tween, LottieExpressions* exps, float& out)
+{
+    if (!prop) return LottiePropRead::Missing;
+    if (prop->type != LottieProperty::Type::Float) return LottiePropRead::Invalid;
+    out = (*static_cast<LottieFloat*>(prop))(frame, tween, exps);
+    return std::isfinite(out) ? LottiePropRead::Ok : LottiePropRead::Invalid;
+}
+
+static inline LottiePropRead _lottieReadInt(LottieProperty* prop, float frame, LottieTween& tween, LottieExpressions* exps, int& out)
+{
+    if (!prop) return LottiePropRead::Missing;
+    if (prop->type != LottieProperty::Type::Integer) return LottiePropRead::Invalid;
+    out = (*static_cast<LottieInteger*>(prop))(frame, tween, exps);
+    return LottiePropRead::Ok;
+}
+
+static inline int _lottiePropNonZero(LottieProperty* prop, float frame, LottieTween& tween, LottieExpressions* exps)
+{
+    if (!prop) return 1;
+    switch (prop->type) {
+        case LottieProperty::Type::Float: return (*static_cast<LottieFloat*>(prop))(frame, tween, exps) != 0.0f;
+        case LottieProperty::Type::Integer: return (*static_cast<LottieInteger*>(prop))(frame, tween, exps) != 0;
+        case LottieProperty::Type::Scalar: {
+            auto v = (*static_cast<LottieScalar*>(prop))(frame, tween, exps);
+            return v.x != 0.0f || v.y != 0.0f;
+        }
+        case LottieProperty::Type::Vector: {
+            auto v = (*static_cast<LottieVector*>(prop))(frame, tween, exps);
+            return v.x != 0.0f || v.y != 0.0f;
+        }
+        case LottieProperty::Type::Color: {
+            auto v = (*static_cast<LottieColor*>(prop))(frame, tween, exps);
+            return v.r != 0 || v.g != 0 || v.b != 0;
+        }
+        default: return 1;
+    }
+}
 
 
 struct LottieFxCustom : LottieEffect
@@ -118,10 +162,31 @@ struct LottieFxCustom : LottieEffect
     {
         LottieProperty* property;
         uint32_t index = 0;
+        uint8_t rawType = 0;   // original effect property type (10 = layer reference)
         unsigned long nm = 0;  //encoded by djb2
         unsigned long mn = 0;  //encoded by djb2
         char* name = nullptr;
         char* matchName = nullptr;
+    };
+
+    enum class Kind : uint8_t {Controller, BoxBlur, HueSaturation};
+
+    struct BoxBlur
+    {
+        float radius = 0.0f;
+        int iterations = 0;       //rounded and clamped to 1..50
+        int direction = 0;        //0: both, 1: horizontal, 2: vertical
+    };
+
+    struct HueSaturation
+    {
+        float hue = 0.0f;
+        float saturation = 0.0f;
+        float lightness = 0.0f;
+        float colorizeHue = 0.0f;
+        float colorizeSaturation = 0.0f;
+        float colorizeLightness = 0.0f;
+        int colorize = 0;
     };
 
     char* name = nullptr;
@@ -129,18 +194,174 @@ struct LottieFxCustom : LottieEffect
 
     LottieFxCustom() : LottieEffect(LottieEffect::Custom) {}
 
+    Kind kind()
+    {
+        if (mn == djb2Encode("ADBE Box Blur2")) return Kind::BoxBlur;
+        if (mn == djb2Encode("ADBE HUE SATURATION")) return Kind::HueSaturation;
+        return Kind::Controller;
+    }
+
+    //Parameters are addressed by the JSON ix index; nm/mn are localized in exports.
+    Property* propertyAtIndex(uint32_t index)
+    {
+        for (auto& p : props) {
+            if (p.index == index) return &p;
+        }
+        return nullptr;
+    }
+
+    static LottiePropRead readFloat(Property* p, float frame, LottieTween& tween, LottieExpressions* exps, float& out)
+    {
+        return _lottieReadFloat(p ? p->property : nullptr, frame, tween, exps, out);
+    }
+
+    static LottiePropRead readInt(Property* p, float frame, LottieTween& tween, LottieExpressions* exps, int& out)
+    {
+        return _lottieReadInt(p ? p->property : nullptr, frame, tween, exps, out);
+    }
+
+    Status classifyBoxBlur(float frame, LottieTween& tween, LottieExpressions* exps, BoxBlur* out)
+    {
+        float radius = 0.0f;
+        if (auto p = propertyAtIndex(1)) {
+            if (readFloat(p, frame, tween, exps, radius) != LottiePropRead::Ok) {
+                TVGLOG("LOTTIE", "Box Blur: invalid blur radius");
+                return Status::Unsupported;
+            }
+        }
+        float iterations = 3.0f;
+        auto pIterations = propertyAtIndex(2);
+        auto iter = pIterations ? readFloat(pIterations, frame, tween, exps, iterations) : LottiePropRead::Missing;
+        if (iter == LottiePropRead::Invalid) {
+            TVGLOG("LOTTIE", "Box Blur: invalid iterations");
+            return Status::Unsupported;
+        }
+        int dimensions = 1;
+        auto pDimensions = propertyAtIndex(3);
+        auto dim = pDimensions ? readInt(pDimensions, frame, tween, exps, dimensions) : LottiePropRead::Missing;
+        if (dim == LottiePropRead::Invalid) {
+            TVGLOG("LOTTIE", "Box Blur: invalid blur dimensions");
+            return Status::Unsupported;
+        }
+        int repeat = 0;
+        auto pRepeat = propertyAtIndex(4);
+        auto rep = pRepeat ? readInt(pRepeat, frame, tween, exps, repeat) : LottiePropRead::Missing;
+        if (rep == LottiePropRead::Invalid) {
+            TVGLOG("LOTTIE", "Box Blur: invalid repeat edge pixels");
+            return Status::Unsupported;
+        }
+        for (auto& p : props) {
+            if (p.index >= 1 && p.index <= 4) continue;
+            if (_lottiePropNonZero(p.property, frame, tween, exps)) {
+                TVGLOG("LOTTIE", "Box Blur: unsupported extra parameter %u", p.index);
+                return Status::Unsupported;
+            }
+        }
+        if (rep == LottiePropRead::Ok && repeat != 0) {
+            TVGLOG("LOTTIE", "Box Blur: repeat edge pixels is not supported");
+            return Status::Unsupported;
+        }
+        if (dim == LottiePropRead::Ok && (dimensions < 1 || dimensions > 3)) {
+            TVGLOG("LOTTIE", "Box Blur: unsupported blur dimensions %d", dimensions);
+            return Status::Unsupported;
+        }
+        if (radius <= 0.0f) return Status::NoOp;
+        if (iter == LottiePropRead::Missing || dim == LottiePropRead::Missing) {
+            TVGLOG("LOTTIE", "Box Blur: missing iterations or blur dimensions");
+            return Status::Unsupported;
+        }
+        auto count = lroundf(iterations);
+        if (count <= 0) return Status::NoOp;
+        if (count > 50) count = 50;
+        if (out) {
+            out->radius = radius;
+            out->iterations = int(count);
+            out->direction = dimensions - 1;
+        }
+        return Status::Executed;
+    }
+
+    Status classifyHueSaturation(float frame, LottieTween& tween, LottieExpressions* exps, HueSaturation* out)
+    {
+        int channel = 1;
+        if (auto p = propertyAtIndex(1)) {
+            if (readInt(p, frame, tween, exps, channel) != LottiePropRead::Ok) {
+                TVGLOG("LOTTIE", "Hue/Saturation: invalid channel control");
+                return Status::Unsupported;
+            }
+        }
+        if (channel != 1) {
+            TVGLOG("LOTTIE", "Hue/Saturation: channel control %d is not supported", channel);
+            return Status::Unsupported;
+        }
+        float hue = 0.0f, saturation = 0.0f, lightness = 0.0f;
+        auto pHue = propertyAtIndex(3);
+        if (!pHue || readFloat(pHue, frame, tween, exps, hue) != LottiePropRead::Ok) {
+            TVGLOG("LOTTIE", "Hue/Saturation: missing or invalid master hue");
+            return Status::Unsupported;
+        }
+        auto pSaturation = propertyAtIndex(4);
+        if (!pSaturation || readFloat(pSaturation, frame, tween, exps, saturation) != LottiePropRead::Ok) {
+            TVGLOG("LOTTIE", "Hue/Saturation: missing or invalid master saturation");
+            return Status::Unsupported;
+        }
+        auto pLightness = propertyAtIndex(5);
+        if (!pLightness || readFloat(pLightness, frame, tween, exps, lightness) != LottiePropRead::Ok) {
+            TVGLOG("LOTTIE", "Hue/Saturation: missing or invalid master lightness");
+            return Status::Unsupported;
+        }
+        int colorize = 0;
+        if (auto p = propertyAtIndex(6)) {
+            if (readInt(p, frame, tween, exps, colorize) != LottiePropRead::Ok || (colorize != 0 && colorize != 1)) {
+                TVGLOG("LOTTIE", "Hue/Saturation: unsupported colorize mode");
+                return Status::Unsupported;
+            }
+        }
+        float colorizeHue = 0.0f, colorizeSaturation = 0.0f, colorizeLightness = 0.0f;
+        float* colorizeValues[3] = {&colorizeHue, &colorizeSaturation, &colorizeLightness};
+        for (uint32_t i = 0; i < 3; ++i) {
+            auto p = propertyAtIndex(7 + i);
+            if (!p) continue;
+            if (readFloat(p, frame, tween, exps, *colorizeValues[i]) != LottiePropRead::Ok) {
+                TVGLOG("LOTTIE", "Hue/Saturation: invalid colorize parameter %u", 7 + i);
+                return Status::Unsupported;
+            }
+        }
+        for (auto& p : props) {
+            //ix2 is only an empty placeholder; ix10 is the non-visual ADBE Force CPU GPU switch.
+            if (p.index >= 1 && p.index <= 10 && p.index != 2) continue;
+            if (_lottiePropNonZero(p.property, frame, tween, exps)) {
+                TVGLOG("LOTTIE", "Hue/Saturation: unsupported extra parameter %u", p.index);
+                return Status::Unsupported;
+            }
+        }
+        if (colorize == 0 && hue == 0.0f && saturation == 0.0f && lightness == 0.0f) return Status::NoOp;
+        if (out) {
+            out->hue = hue;
+            out->saturation = saturation;
+            out->lightness = lightness;
+            out->colorize = colorize;
+            out->colorizeHue = colorizeHue;
+            out->colorizeSaturation = colorizeSaturation;
+            out->colorizeLightness = colorizeLightness;
+        }
+        return Status::Executed;
+    }
+
+    Status classify(float frame, LottieTween& tween, LottieExpressions* exps, BoxBlur* blur = nullptr, HueSaturation* hs = nullptr)
+    {
+        switch (kind()) {
+            case Kind::BoxBlur: return classifyBoxBlur(frame, tween, exps, blur);
+            case Kind::HueSaturation: return classifyHueSaturation(frame, tween, exps, hs);
+            default: return Status::NoOp;
+        }
+    }
+
+    //Kept for callers that classify a custom effect without the builder context.
     bool unsupported(float frame)
     {
-        // These two visual effects also use the custom controller encoding.
-        auto blur = mn == djb2Encode("ADBE Box Blur2");
-        if (!blur && mn != djb2Encode("ADBE HUE SATURATION")) return false;
-        for (auto& p : props) {
-            if (blur ? p.index != 1 : (p.index < 3 || p.index > 6)) continue;
-            if (p.property->exp) return true;
-            if (p.property->type == LottieProperty::Type::Float && (*static_cast<LottieFloat*>(p.property))(frame) != 0) return true;
-            if (p.property->type == LottieProperty::Type::Integer && (*static_cast<LottieInteger*>(p.property))(frame) != 0) return true;
-        }
-        return false;
+        LottieTween tween;
+        return classify(frame, tween, nullptr) == Status::Unsupported;
     }
 
     ~LottieFxCustom()
@@ -171,6 +392,7 @@ struct LottieFxCustom : LottieEffect
         }
         if (prop) {
             props.push({prop, });
+            props.last().rawType = static_cast<uint8_t>(type);
             return &props.last();
         }
         return nullptr;
@@ -253,6 +475,110 @@ struct LottieFxGaussianBlur : LottieEffect
     LottieInteger wrap = 0;
 
     LottieFxGaussianBlur() : LottieEffect(LottieEffect::GaussianBlur) {}
+};
+
+
+struct LottieFxPuppet : LottieEffect
+{
+    enum class MeshState : uint8_t {Empty, Corrupt, Valid};
+
+    LottieFxPuppet() : LottieEffect(LottieEffect::Puppet) {}
+
+    MeshState meshState() const
+    {
+        if (meshAtoms == 0) return MeshState::Empty;
+        if (corrupt || validAtoms != meshAtoms) return MeshState::Corrupt;
+        return MeshState::Valid;
+    }
+
+    uint32_t meshAtoms = 0;    //ADBE FreePin3 Mesh Atom entries found in the Mesh Group
+    uint32_t validAtoms = 0;   //atoms with non-empty topology and a positive triangle count
+    uint32_t posPins = 0;
+    bool corrupt = false;
+    bool badTopology = false;
+    bool badTriangles = false;
+    bool badPinTime = false;
+};
+
+
+struct LottieFxSetMatte : LottieEffect
+{
+    enum Channel : uint8_t {Red = 1, Green, Blue, Alpha, Luma, Hue, Lightness, Saturation, Full, Off};
+
+    struct Values
+    {
+        int layer = 0;
+        int channel = Off;
+        bool invert = false;
+        int sizePolicy = 1;
+        int composite = 1;
+        int premultiply = 1;
+    };
+
+    //ef uses ty=10 (layer reference) and ty=7 (integer dropdowns). Floats avoid the int8 truncation
+    //of LottieInteger and support expressions returning a layer index.
+    LottieFloat layer = 0.0f;        //1: Take Matte From Layer
+    LottieFloat channel = 0.0f;      //2: Use For Matte
+    LottieFloat invert = 0.0f;       //3: Invert Matte
+    LottieFloat sizePolicy = 1.0f;   //4: If Layer Sizes Differ (1: Stretch To Fit)
+    LottieFloat composite = 1.0f;    //5: Composite Matte with Original
+    LottieFloat premultiply = 1.0f;  //6: Premultiply Matte Layer
+
+    LottieFxSetMatte() : LottieEffect(LottieEffect::SetMatte) {}
+
+    Status classify(float frame, LottieTween& tween, LottieExpressions* exps, Values& out)
+    {
+        float layerValue = 0.0f;
+        if (_lottieReadFloat(&layer, frame, tween, exps, layerValue) != LottiePropRead::Ok || layerValue < 1.0f || layerValue > 32767.0f) {
+            TVGLOG("LOTTIE", "Set Matte: invalid source layer index");
+            return Status::Unsupported;
+        }
+        float channelValue = 0.0f;
+        if (_lottieReadFloat(&channel, frame, tween, exps, channelValue) != LottiePropRead::Ok) {
+            TVGLOG("LOTTIE", "Set Matte: missing or invalid matte channel");
+            return Status::Unsupported;
+        }
+        auto channelType = int(lroundf(channelValue));
+        if (channelType < Red || channelType > Off) {
+            TVGLOG("LOTTIE", "Set Matte: unsupported matte channel");
+            return Status::Unsupported;
+        }
+        if (channelType >= Red && channelType <= Blue) {
+            TVGLOG("LOTTIE", "Set Matte: R/G/B matte channels are not implemented");
+            return Status::Unsupported;
+        }
+        if (channelType >= Hue && channelType <= Saturation) {
+            TVGLOG("LOTTIE", "Set Matte: Hue/Lightness/Saturation matte channels are not implemented");
+            return Status::Unsupported;
+        }
+        float invertValue = 1.0f;
+        if (_lottieReadFloat(&invert, frame, tween, exps, invertValue) != LottiePropRead::Ok || (invertValue != 0.0f && invertValue != 1.0f)) {
+            TVGLOG("LOTTIE", "Set Matte: invalid invert option");
+            return Status::Unsupported;
+        }
+        float sizeValue = 1.0f;
+        if (_lottieReadFloat(&sizePolicy, frame, tween, exps, sizeValue) != LottiePropRead::Ok || sizeValue != 1.0f) {
+            TVGLOG("LOTTIE", "Set Matte: unsupported layer size policy");
+            return Status::Unsupported;
+        }
+        float compositeValue = 1.0f;
+        if (_lottieReadFloat(&composite, frame, tween, exps, compositeValue) != LottiePropRead::Ok || compositeValue != 1.0f) {
+            TVGLOG("LOTTIE", "Set Matte: compositing the matte without the original is not supported");
+            return Status::Unsupported;
+        }
+        float premultiplyValue = 1.0f;
+        if (_lottieReadFloat(&premultiply, frame, tween, exps, premultiplyValue) != LottiePropRead::Ok || premultiplyValue != 1.0f) {
+            TVGLOG("LOTTIE", "Set Matte: premultiplying the matte layer is not supported");
+            return Status::Unsupported;
+        }
+        out.layer = int(lroundf(layerValue));
+        out.channel = channelType;
+        out.invert = (invertValue != 0.0f);
+        out.sizePolicy = int(lroundf(sizeValue));
+        out.composite = int(lroundf(compositeValue));
+        out.premultiply = int(lroundf(premultiplyValue));
+        return Status::Executed;
+    }
 };
 
 
@@ -1348,6 +1674,8 @@ struct LottieComposition
     bool expressions = false;
     bool initiated = false;
     uint8_t quality = 50;
+    bool staticColorFallback = false;   // caller opted in to static RGBA fallback for missing color controllers
+    bool staticColorUsed = false;       // a static RGBA fallback was actually used this session
 };
 
 #endif //_TVG_LOTTIE_MODEL_H_

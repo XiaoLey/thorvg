@@ -580,6 +580,37 @@ void GlEffectDropShadowTask::run(GlStateCache& state)
 }
 
 /************************************************************************/
+/* GlBoxBlurTask Class Implementation                                   */
+/************************************************************************/
+
+void GlBoxBlurTask::run(GlStateCache& state)
+{
+    const auto width = dstFbo->width;
+    const auto height = dstFbo->height;
+    if (width <= 0 || height <= 0 || tasks.empty()) return;
+
+    state.viewport(0, 0, width, height);
+    state.scissor(0, 0, width, height);
+    // Copy the scene into the first intermediate target so the first pass can
+    // read it while ping-ponging between the two pooled targets.
+    state.bindFramebuffer(GL_READ_FRAMEBUFFER, dstFbo->fbo);
+    state.bindFramebuffer(GL_DRAW_FRAMEBUFFER, dstCopyFbo0->resolvedFbo);
+    GL_CHECK(glBlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_NEAREST));
+
+    state.disable(GL_BLEND);
+    state.depthFunc(GL_ALWAYS);
+    auto count = tasks.count;
+    for (uint32_t i = 0; i < count; ++i) {
+        GLuint target = dstFbo->fbo;
+        if (i + 1 < count) target = ((i & 1) == 0) ? dstCopyFbo1->resolvedFbo : dstCopyFbo0->resolvedFbo;
+        state.bindFramebuffer(GL_FRAMEBUFFER, target);
+        tasks[i]->run(state);
+    }
+    state.depthFunc(GL_GREATER);
+    state.enable(GL_BLEND);
+}
+
+/************************************************************************/
 /* GlEffectTask Class Implementation                                    */
 /************************************************************************/
 

@@ -284,6 +284,25 @@ struct GlEffectDropShadowTask : GlRenderTask
     GlRenderTarget* dstCopyFbo1;
 };
 
+struct GlBoxBlurTask : GlRenderTask
+{
+    GlBoxBlurTask(GlRenderTarget* dstFbo, GlRenderTarget* dstCopyFbo0, GlRenderTarget* dstCopyFbo1) :
+        GlRenderTask(nullptr), dstFbo(dstFbo), dstCopyFbo0(dstCopyFbo0), dstCopyFbo1(dstCopyFbo1) {};
+
+    ~GlBoxBlurTask()
+    {
+        for (auto p : tasks) delete (p);
+        tasks.clear();
+    }
+
+    void run(GlStateCache& state) override;
+
+    Array<GlRenderTask*> tasks;
+    GlRenderTarget* dstFbo;
+    GlRenderTarget* dstCopyFbo0;
+    GlRenderTarget* dstCopyFbo1;
+};
+
 struct GlEffectTask : GlRenderTask
 {
     GlEffectTask(GlProgram* program, GlRenderTarget* dstFbo, GlRenderTarget* dstCopyFbo) :
