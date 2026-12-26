@@ -43,10 +43,6 @@ struct PictureImpl : Picture
     float w = 0, h = 0;
     FilterMethod filter = FilterMethod::Bilinear;
     bool resizing = false;
-    // Lottie policy textures may have independent horizontal/vertical
-    // densities. Their logical rectangle must still map to the complete
-    // texture, including both outer edges. Other pictures keep aspect fit.
-    bool adaptive = false;
 
     PictureImpl() : impl(Paint::Impl(this))
     {
@@ -79,9 +75,11 @@ struct PictureImpl : Picture
             }
             //Overriding Transformation by the desired image size
             auto m = transform;
-            if (adaptive) {
-                auto sx = w / float(bitmap->w);
-                auto sy = h / float(bitmap->h);
+            if (auto grid = bitmap->grid) {
+                // Crop offsets belong to the sampler. Preserve a single
+                // physical transform for every view of the same grid.
+                auto sx = w / float(grid->w);
+                auto sy = h / float(grid->h);
                 m = m * Matrix{sx, 0, pivot.x, 0, sy, pivot.y, 0, 0, 1};
             } else {
                 auto sx = w / loader->w;
@@ -217,7 +215,6 @@ struct PictureImpl : Picture
         dup->h = h;
         dup->filter = filter;
         dup->resizing = resizing;
-        dup->adaptive = adaptive;
 
         return picture;
     }

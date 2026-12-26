@@ -157,7 +157,13 @@ struct GlImage : GlDrawable
 {
     void destroy(GlRenderer& renderer) override;
 
-    const RenderSurface* surface;
+    struct Tile
+    {
+        const RenderSurface* view;
+        GLuint id;
+    };
+    Array<Tile> tiles;
+    const RenderSurface* surface = nullptr;
     GLuint texId = 0;
     uint16_t stamp;  // Tracks TextureMgr::stamp ownership of texId.
     FilterMethod filter;

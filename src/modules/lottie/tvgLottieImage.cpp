@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <vector>
 
 #include "tvgMath.h"
@@ -30,52 +31,61 @@ using ImageReport = tvg::LottieAnimation::ImageReport;
 
 namespace {
 
-struct TileSpec
+struct TilePlan
 {
-    uint32_t ownerX0, ownerY0, ownerX1, ownerY1;
-    uint32_t x0, y0, x1, y1;
+    uint32_t columns, rows, stepX, stepY;
+    uint64_t bytes;
+
+    bool setup(uint32_t w, uint32_t h, uint32_t edge)
+    {
+        // Never enumerate a potentially enormous grid just to find its cost.
+        if (edge < 3 && (w > edge || h > edge)) return false;
+        stepX = w <= edge ? w : edge - 2;
+        stepY = h <= edge ? h : edge - 2;
+        columns = 1 + (w - 1) / stepX;
+        rows = 1 + (h - 1) / stepY;
+        auto paddedW = w + 2ull * (columns - 1);
+        auto paddedH = h + 2ull * (rows - 1);
+        if (paddedH > UINT64_MAX / 4 / paddedW) return false;
+        bytes = paddedW * paddedH * 4;
+        return true;
+    }
 };
 
-uint64_t tileBytes(const std::vector<TileSpec>& tiles)
+// One contiguous output region is the final CPU backing store. Upload strided
+// subviews directly, including one shared texel on either side of each seam.
+struct GridLoader : RawLoader
 {
-    uint64_t total = 0;
-    for (auto& tile : tiles) {
-        auto bytes = uint64_t(tile.x1 - tile.x0) * (tile.y1 - tile.y0) * 4;
-        if (bytes > std::numeric_limits<uint64_t>::max() - total) return std::numeric_limits<uint64_t>::max();
-        total += bytes;
-    }
-    return total;
-}
+    RenderImageGrid grid;
 
-// Split only the requested density region. Adjacent textures overlap by one
-// target texel; the holder clip gives every sample exactly one owner. The
-// texture coordinates and sampling phase are derived from the full grid, so a
-// tile boundary never restarts filtering.
-bool makePlan(uint32_t gridW, uint32_t gridH, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
-              uint32_t maxEdge, std::vector<TileSpec>& tiles)
-{
-    tiles.clear();
-    if (!gridW || !gridH || x0 >= x1 || y0 >= y1 || x1 > gridW || y1 > gridH || !maxEdge) return false;
-    auto pad = maxEdge >= 3 ? 1u : 0u;
-    auto owned = maxEdge - pad * 2;
-    for (auto y = y0; y < y1;) {
-        auto oy1 = y + std::min(owned, y1 - y);
-        for (auto x = x0; x < x1;) {
-            auto ox1 = x + std::min(owned, x1 - x);
-            TileSpec tile;
-            tile.ownerX0 = x; tile.ownerY0 = y; tile.ownerX1 = ox1; tile.ownerY1 = oy1;
-            tile.x0 = x > pad ? x - pad : 0;
-            tile.y0 = y > pad ? y - pad : 0;
-            tile.x1 = std::min(gridW, ox1 + pad);
-            tile.y1 = std::min(gridH, oy1 + pad);
-            if (tile.x1 - tile.x0 > maxEdge || tile.y1 - tile.y0 > maxEdge) return false;
-            tiles.push_back(tile);
-            x = ox1;
+    bool init(const TilePlan& plan, uint32_t gridW, uint32_t gridH, uint32_t x0, uint32_t y0)
+    {
+        grid.w = gridW;
+        grid.h = gridH;
+        grid.x = x0;
+        grid.y = y0;
+        grid.count = plan.columns * plan.rows;
+        grid.tiles = new (std::nothrow) RenderImageTile[grid.count];
+        if (!grid.tiles) return false;
+        auto tile = grid.tiles;
+        for (uint32_t y = 0; y < surface.h; y += plan.stepY) {
+            auto bottom = std::min(y + plan.stepY, surface.h);
+            for (uint32_t x = 0; x < surface.w; x += plan.stepX, ++tile) {
+                auto right = std::min(x + plan.stepX, surface.w);
+                tile->owner = {int32_t(x0 + x), int32_t(y0 + y), int32_t(x0 + right), int32_t(y0 + bottom)};
+                auto left = x ? x - 1 : x;
+                auto top = y ? y - 1 : y;
+                tile->x = x0 + left;
+                tile->y = y0 + top;
+                tile->surface.setup(surface.buf32 + size_t(top) * surface.stride + left, surface.stride,
+                                    right - left + (right < surface.w), bottom - top + (bottom < surface.h),
+                                    surface.channelSize, surface.cs);
+            }
         }
-        y = oy1;
+        surface.grid = &grid;
+        return true;
     }
-    return !tiles.empty();
-}
+};
 
 bool finiteAffine(const tvg::Matrix& m)
 {
@@ -267,7 +277,7 @@ struct LottieImageManager::Impl
         uint32_t srcW = 0, srcH = 0;
         uint32_t gridW = 0, gridH = 0;       // sampling density for the complete atlas
         uint32_t coverX0 = 0, coverY0 = 0, coverX1 = 0, coverY1 = 0; // union actually decoded
-        uint32_t ownerX0, ownerY0, ownerX1, ownerY1;
+        uint32_t maxEdge;
         uint32_t columns = 0, rows = 0;
         uint64_t bytes = 0;
         uint64_t lastUse = 0;
@@ -305,7 +315,7 @@ struct LottieImageManager::Impl
     {
         // The cache owns one reference. A scene currently using the paint
         // holds another; it must finish rendering before the texture can go.
-        return resource->paint && resource->paint->refCnt() <= 1;
+        return resource->paint->refCnt() == 1 && to<PictureImpl>(resource->paint)->loader->sharing == 0;
     }
 
     void record(LottieImage* image, int32_t layer, uint32_t requestedW, uint32_t requestedH,
@@ -381,14 +391,14 @@ struct LottieImageManager::Impl
         if (totalResident > std::min(policy.totalBudget, policy.deviceBudget)) return nullptr;
         Resource* best = nullptr;
         for (auto resource : resources) {
-            if (resource->bytes > policy.imageBudget) continue;
+            if (resource->bytes > policy.imageBudget || resource->maxEdge > policy.maxTextureSize) continue;
             if (resource->hash1 != hash1 || resource->hash2 != hash2 || resource->compressedSize != compressed ||
                 resource->logicalW != logicalW || resource->logicalH != logicalH) continue;
             // Extra texels belong to the filter, not to the drawable region.
             // A different grid also changes the area filter, even at higher density.
             if (resource->gridW != needW || resource->gridH != needH) continue;
-            if (resource->ownerX0 > x0 || resource->ownerY0 > y0 ||
-                resource->ownerX1 < x1 || resource->ownerY1 < y1) continue;
+            if (resource->coverX0 > x0 || resource->coverY0 > y0 ||
+                resource->coverX1 < x1 || resource->coverY1 < y1) continue;
             if (!best || resource->bytes < best->bytes) best = resource;
         }
         return best;
@@ -423,14 +433,9 @@ Result LottieImageManager::policy(const ImagePolicy& value)
             value.visible.yMax <= value.visible.yMin || value.visible.xMax > int32_t(value.width) ||
             value.visible.yMax > int32_t(value.height)) return Result::InvalidArguments;
     }
-    // Density variants stay reusable across canvas/crop/budget changes.
-    // A new device edge limit is the exception: already uploaded buckets may
-    // exceed it, so they are rebuilt for the new device constraint.
-    auto previousEdge = impl->policy.maxTextureSize ? impl->policy.maxTextureSize : 16384u;
-    auto nextEdge = value.maxTextureSize ? value.maxTextureSize : 16384u;
-    if (impl->active && previousEdge != nextEdge) impl->clear();
+    // Keep compatible variants, even when a new device changes the edge limit.
     impl->policy = value;
-    impl->policy.maxTextureSize = nextEdge;
+    if (!impl->policy.maxTextureSize) impl->policy.maxTextureSize = 16384;
     impl->active = true;
     impl->prune();
     return Result::Success;
@@ -592,14 +597,14 @@ Paint* LottieImageManager::acquire(LottieImage* image, int32_t layer, const Matr
     const auto maxEdge = impl->policy.maxTextureSize ? impl->policy.maxTextureSize : 16384u;
     const auto perImage = std::min({impl->policy.imageBudget, impl->policy.deviceBudget, impl->policy.totalBudget});
     const auto totalLimit = std::min(impl->policy.totalBudget, impl->policy.deviceBudget);
-    std::vector<TileSpec> plan;
-    if (!makePlan(wantedW, wantedH, rx0, ry0, rx1, ry1, maxEdge, plan)) {
+    TilePlan plan;
+    if (!plan.setup(rx1 - rx0, ry1 - ry0, maxEdge)) {
         impl->record(image, layer, wantedW, wantedH, nullptr, 0, ImageIssue::DeviceLimit);
         return nullptr;
     }
     uint32_t actualW = wantedW, actualH = wantedH;
     uint32_t ax0 = rx0, ay0 = ry0, ax1 = rx1, ay1 = ry1;
-    auto bytes = tileBytes(plan);
+    auto& bytes = plan.bytes;
     auto fixed = uint64_t(0);
     for (auto resource : impl->resources) if (!impl->isEvictable(resource)) fixed += resource->bytes;
     auto capacity = totalLimit > fixed ? totalLimit - fixed : 0;
@@ -630,11 +635,10 @@ Paint* LottieImageManager::acquire(LottieImage* image, int32_t layer, const Matr
             ay1 = std::min<int64_t>(actualH, int64_t(std::ceil(double(ry1) * actualH / wantedH)));
             if (ax0 >= ax1) ax1 = std::min(actualW, ax0 + 1);
             if (ay0 >= ay1) ay1 = std::min(actualH, ay0 + 1);
-            if (!makePlan(actualW, actualH, ax0, ay0, ax1, ay1, maxEdge, plan)) {
+            if (!plan.setup(ax1 - ax0, ay1 - ay0, maxEdge)) {
                 impl->record(image, layer, wantedW, wantedH, nullptr, 0, ImageIssue::DeviceLimit);
                 return nullptr;
             }
-            bytes = tileBytes(plan);
         }
         if (bytes > allowed) {
             impl->record(image, layer, wantedW, wantedH, nullptr, 0, ImageIssue::BudgetExceeded);
@@ -652,6 +656,12 @@ Paint* LottieImageManager::acquire(LottieImage* image, int32_t layer, const Matr
         }
     }
 
+    // Bound descriptor and draw-task growth independently of RGBA bytes.
+    if (uint64_t(plan.columns) * plan.rows > 65536 || bytes > SIZE_MAX) {
+        impl->record(image, layer, wantedW, wantedH, nullptr, 0, ImageIssue::DeviceLimit);
+        return nullptr;
+    }
+
     // The output buffers are now known to fit. Release only unreferenced LRU
     // entries before the decoder allocates its first output tile.
     impl->evictFor(bytes, totalLimit);
@@ -664,57 +674,9 @@ Paint* LottieImageManager::acquire(LottieImage* image, int32_t layer, const Matr
     impl->record(image, layer, wantedW, wantedH, nullptr, 0, ImageIssue::Unsupported);
     return nullptr;
 #else
-    std::vector<tvg::Picture*> decoded;
-    decoded.reserve(plan.size());
-    uint64_t peakTemporary = 0;
-    ImageIssue failed = ImageIssue::None;
-    auto makePicture = [&](uint32_t* pixels, const TileSpec& tile) -> tvg::Picture* {
-        auto picture = tvg::Picture::gen();
-        auto w = tile.x1 - tile.x0;
-        auto h = tile.y1 - tile.y0;
-        // Attach the owned buffer directly. Going through LoaderMgr's raw
-        // pointer cache would serialize independent animation workers on its
-        // global list and is unnecessary: each resource is already private.
-        auto loader = new RawLoader;
-        if (!loader->open(pixels, w, w, h, tvg::ColorSpace::ABGR8888, Ownership::Transfer)) {
-            delete loader;
-            tvg::free(pixels);
-            picture->unref();
-            return nullptr;
-        }
-        auto implPicture = tvg::to<tvg::PictureImpl>(picture);
-        if (implPicture->load(loader) != Result::Success) {
-            tvg::free(pixels);
-            picture->unref();
-            return nullptr;
-        }
-        implPicture->adaptive = true;
-        auto logicalLeft = double(tile.x0) * logicalW / actualW;
-        auto logicalTop = double(tile.y0) * logicalH / actualH;
-        auto logicalRight = double(tile.x1) * logicalW / actualW;
-        auto logicalBottom = double(tile.y1) * logicalH / actualH;
-        picture->size(float(logicalRight - logicalLeft), float(logicalBottom - logicalTop));
-        picture->translate(float(logicalLeft), float(logicalTop));
-        return picture;
-    };
-
-    // Both decoders produce the same premultiplied RGBA8 samples. A single
-    // decode covers the union of all tiles; only that bounded region is
-    // staged, and every tile is then copied with its overlap and sampling
-    // phase intact. One pass keeps cold latency independent of tile count.
-    bool multiple = plan.size() > 1;
-    uint32_t sx0 = actualW, sy0 = actualH, sx1 = 0, sy1 = 0;
-    for (auto& tile : plan) {
-        sx0 = std::min(sx0, tile.x0); sy0 = std::min(sy0, tile.y0);
-        sx1 = std::max(sx1, tile.x1); sy1 = std::max(sy1, tile.y1);
-    }
-    auto stageW = sx1 - sx0, stageH = sy1 - sy0;
-    auto stageBytes = uint64_t(stageW) * stageH * sizeof(uint32_t);
-    if (multiple && stageBytes > impl->policy.temporaryBudget) {
-        impl->record(image, layer, wantedW, wantedH, nullptr, 0, ImageIssue::BudgetExceeded);
-        return nullptr;
-    }
-    auto decoderBudget = impl->policy.temporaryBudget - (multiple ? stageBytes : 0);
+    auto sx0 = ax0, sy0 = ay0;
+    auto stageW = ax1 - ax0, stageH = ay1 - ay0;
+    auto decoderBudget = impl->policy.temporaryBudget;
     uint32_t* staged = nullptr;
     unsigned decodeError = 0;
     uint64_t decoderPeak = 0;
@@ -742,56 +704,28 @@ Paint* LottieImageManager::acquire(LottieImage* image, int32_t layer, const Matr
         decodeError = 0x80000003u;
 #endif
     }
-    peakTemporary = decoderPeak + (multiple ? stageBytes : 0);
-    if (decodeError) {
-        failed = Impl::mapFailure(decodeError);
-    } else if (!multiple) {
-        if (auto picture = makePicture(staged, plan[0])) decoded.push_back(picture);
-        else failed = ImageIssue::BudgetExceeded;
-    } else if (staged) {
-        for (auto& tile : plan) {
-            auto w = tile.x1 - tile.x0;
-            auto h = tile.y1 - tile.y0;
-            auto bytesForTile = uint64_t(w) * h * sizeof(uint32_t);
-            auto pixels = bytesForTile <= SIZE_MAX ? static_cast<uint32_t*>(tvg::malloc(static_cast<size_t>(bytesForTile))) : nullptr;
-            if (!pixels) { failed = ImageIssue::BudgetExceeded; break; }
-            for (uint32_t row = 0; row < h; ++row) {
-                auto source = staged + (size_t(tile.y0 - sy0 + row) * stageW + (tile.x0 - sx0));
-                std::memcpy(pixels + size_t(row) * w, source, size_t(w) * sizeof(uint32_t));
-            }
-            auto picture = makePicture(pixels, tile);
-            if (!picture) { failed = ImageIssue::BudgetExceeded; break; }
-            decoded.push_back(picture);
-        }
+    if (decodeError || !staged || Impl::isCancelled(impl)) {
         tvg::free(staged);
-    } else failed = ImageIssue::BudgetExceeded;
-    if (failed != ImageIssue::None) {
-        for (auto picture : decoded) picture->unref();
-        impl->record(image, layer, wantedW, wantedH, nullptr, peakTemporary, failed);
+        auto issue = decodeError ? Impl::mapFailure(decodeError) : (staged ? ImageIssue::Cancelled : ImageIssue::BudgetExceeded);
+        impl->record(image, layer, wantedW, wantedH, nullptr, decoderPeak, issue);
         return nullptr;
     }
 
-    tvg::Paint* root = nullptr;
-    if (decoded.size() == 1) {
-        root = decoded[0];
-        root->ref();
-    } else {
-        auto group = tvg::Scene::gen();
-        for (size_t i = 0; i < decoded.size(); ++i) {
-            auto holder = tvg::Scene::gen();
-            auto clip = tvg::Shape::gen();
-            auto left = double(plan[i].ownerX0) * logicalW / actualW;
-            auto top = double(plan[i].ownerY0) * logicalH / actualH;
-            auto right = double(plan[i].ownerX1) * logicalW / actualW;
-            auto bottom = double(plan[i].ownerY1) * logicalH / actualH;
-            clip->appendRect(float(left), float(top), float(right - left), float(bottom - top));
-            holder->clip(clip);
-            holder->add(decoded[i]);
-            group->add(holder);
-        }
-        root = group;
-        root->ref();
+    auto loader = new GridLoader;
+    loader->open(staged, stageW, stageW, stageH, ColorSpace::ABGR8888, Ownership::Transfer);
+    if (!loader->init(plan, actualW, actualH, ax0, ay0)) {
+        delete loader;
+        impl->record(image, layer, wantedW, wantedH, nullptr, decoderPeak, ImageIssue::BudgetExceeded);
+        return nullptr;
     }
+    auto root = tvg::Picture::gen();
+    root->ref();
+    if (to<PictureImpl>(root)->load(loader) != Result::Success) {
+        root->unref();
+        impl->record(image, layer, wantedW, wantedH, nullptr, decoderPeak, ImageIssue::BudgetExceeded);
+        return nullptr;
+    }
+    root->size(logicalW, logicalH);
 
     auto resource = new Impl::Resource;
     resource->hash1 = image->assetHash1; resource->hash2 = image->assetHash2;
@@ -799,25 +733,17 @@ Paint* LottieImageManager::acquire(LottieImage* image, int32_t layer, const Matr
     resource->logicalW = logicalW; resource->logicalH = logicalH;
     resource->srcW = srcW; resource->srcH = srcH;
     resource->gridW = actualW; resource->gridH = actualH;
-    resource->ownerX0 = ax0; resource->ownerY0 = ay0;
-    resource->ownerX1 = ax1; resource->ownerY1 = ay1;
-    resource->coverX0 = actualW; resource->coverY0 = actualH;
-    resource->coverX1 = resource->coverY1 = 0;
-    for (auto& tile : plan) {
-        resource->coverX0 = std::min(resource->coverX0, tile.x0);
-        resource->coverY0 = std::min(resource->coverY0, tile.y0);
-        resource->coverX1 = std::max(resource->coverX1, tile.x1);
-        resource->coverY1 = std::max(resource->coverY1, tile.y1);
-    }
-    resource->columns = static_cast<uint32_t>(std::count_if(plan.begin(), plan.end(),
-                                                            [&](auto& t) { return t.ownerY0 == plan[0].ownerY0; }));
-    resource->rows = static_cast<uint32_t>(plan.size()) / resource->columns;
+    resource->coverX0 = ax0; resource->coverY0 = ay0;
+    resource->coverX1 = ax1; resource->coverY1 = ay1;
+    resource->columns = plan.columns;
+    resource->rows = plan.rows;
+    resource->maxEdge = std::max(std::min(stageW, maxEdge), std::min(stageH, maxEdge));
     resource->bytes = bytes;
     resource->lastUse = ++impl->clock;
     resource->paint = root;
     impl->resources.push_back(resource);
     impl->totalResident += bytes;
-    impl->record(image, layer, wantedW, wantedH, resource, peakTemporary,
+    impl->record(image, layer, wantedW, wantedH, resource, decoderPeak,
                  degraded ? ImageIssue::Degraded : ImageIssue::None);
     return root;
 #endif

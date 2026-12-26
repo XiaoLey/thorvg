@@ -37,10 +37,12 @@ static SwOutline* _genOutline(SwImage& image, SwMpool* mpool, unsigned tid)
     auto w = static_cast<float>(image.w);
     auto h = static_cast<float>(image.h);
 
-    path.moveTo({0.0f, 0.0f});
-    path.lineTo({w, 0.0f});
-    path.lineTo({w, h});
-    path.lineTo({0.0f, h});
+    auto x = image.grid ? float(image.grid->x) : 0.0f;
+    auto y = image.grid ? float(image.grid->y) : 0.0f;
+    path.moveTo({x, y});
+    path.lineTo({x + w, y});
+    path.lineTo({x + w, y + h});
+    path.lineTo({x, y + h});
     path.close();
 
     outline->fillRule = FillRule::NonZero;
@@ -67,7 +69,7 @@ void SwImageScaler::prepare(const Matrix& transform, const RenderRegion& bbox)
     // axis-aligned scaling maps every scanline to the same source columns
     for (auto x = bbox.xMin; x < bbox.xMax; ++x) {
         float sx;
-        if (!coord(x, itransform.e11, itransform.e13, image.w, sx)) {
+        if (!coord(x, itransform.e11, itransform.e13, image.grid ? image.grid->x : 0, image.w, sx)) {
             if (!columns.empty()) break;
             ++xMin;
             continue;
@@ -88,7 +90,7 @@ void SwImageScaler::prepare(const Matrix& transform, const RenderRegion& bbox)
 bool SwImageScaler::row(int32_t x, int32_t y, Row& row) const
 {
     float sy;
-    if (!coord(y, scaleY, offsetY, image.h, sy)) return false;
+    if (!coord(y, scaleY, offsetY, image.grid ? image.grid->y : 0, image.h, sy)) return false;
 
     row.column = columns.data + (x - xMin);
     if (radius) {
@@ -115,6 +117,10 @@ bool imagePrepare(SwImage& image, const Matrix& transform, const RenderRegion& c
             image.method = SwImage::Method::Direct;
             image.ox = -static_cast<int32_t>(nearbyint(transform.e13));
             image.oy = -static_cast<int32_t>(nearbyint(transform.e23));
+            if (image.grid) {
+                image.ox -= int32_t(image.grid->x);
+                image.oy -= int32_t(image.grid->y);
+            }
         } else {
             image.method = SwImage::Method::Scaled;
             image.scale = scaling(transform);

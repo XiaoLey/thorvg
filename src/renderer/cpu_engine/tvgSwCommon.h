@@ -275,6 +275,7 @@ struct SwImage
 {
     enum struct Method : uint8_t {Direct = 0, Scaled, Texmap};
 
+    const RenderImageGrid* grid = nullptr;
     SwOutline*   outline = nullptr;
     SwRle*   rle = nullptr;
     union {
@@ -324,9 +325,9 @@ struct SwImageScaler
 
     SwImageScaler(const SwImage& image) : image(image) {}
 
-    bool coord(int32_t pos, float scale, float offset, uint32_t size, float& coord) const
+    bool coord(int32_t pos, float scale, float offset, uint32_t origin, uint32_t size, float& coord) const
     {
-        auto center = (pos + 0.5f) * scale + offset;
+        auto center = (pos + 0.5f) * scale + offset - float(origin);
         if (!(center >= 0.0f && center < float(size))) return false;
         coord = image.filter == FilterMethod::Bilinear ? std::max(0.0f, center - 0.5f) : center;
         return true;
@@ -582,6 +583,7 @@ SwMpool* mpoolReq();
 void rasterInit();
 Result rasterCompositor(SwSurface* surface);
 bool rasterShape(SwSurface* surface, SwShape* shape, const RenderRegion& bbox, RenderColor& c);
+bool rasterGridImage(SwSurface* surface, const SwImage& image, const Matrix& transform, const RenderRegion& bbox, uint8_t opacity);
 bool rasterTexmapPolygon(SwSurface* surface, const SwImage& image, const Matrix& transform, const RenderRegion& bbox, uint8_t opacity);
 bool rasterScaledImage(SwSurface* surface, const SwImageScaler& scaler, const RenderRegion& bbox, uint8_t opacity);
 bool rasterDirectImage(SwSurface* surface, const SwImage& image, const RenderRegion& bbox, uint8_t opacity);

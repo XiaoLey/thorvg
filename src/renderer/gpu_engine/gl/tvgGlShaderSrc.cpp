@@ -353,6 +353,24 @@ const char* IMAGE_FRAG_SHADER = TVG_COMPOSE_SHADER(
    }                                                                                        \n
 );
 
+// Keep the outer polygon for MSAA. Internal boundaries select a single
+// texture at the fragment center, without applying a second coverage mask.
+const char* GRID_FRAG_SHADER = TVG_COMPOSE_SHADER(
+    uniform sampler2D uTexture;                                                             \n
+    layout(std140) uniform Params { vec4 owner; vec4 grid; };                               \n
+    in vec2 vUV;                                                                            \n
+    flat in float vOpacity;                                                                 \n
+    out vec4 FragColor;                                                                     \n
+    void main()                                                                             \n
+    {                                                                                       \n
+        vec2 p = vUV * grid.xy;                                                             \n
+        vec2 cell = clamp(floor(p), vec2(0.0), grid.xy - 1.0);                              \n
+        if (any(lessThan(cell, owner.xy)) || any(greaterThanEqual(cell, owner.zw))) discard; \n
+        vec2 local = roundEven(p * 256.0) / 256.0 - grid.zw;                                \n
+        FragColor = texture(uTexture, local / vec2(textureSize(uTexture, 0))) * vOpacity / 255.0; \n
+    }                                                                                       \n
+);
+
 const char* MASK_VERT_SHADER = TVG_COMPOSE_SHADER(
     uniform float uDepth;                                   \n
     layout(location = 0) in vec2 aLocation;                 \n

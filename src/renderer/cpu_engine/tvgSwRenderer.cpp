@@ -205,6 +205,7 @@ struct SwImageTask : SwTask
         rasterConvertCS(source, renderer->surface->cs);
         rasterPremultiplySurface(source);
 
+        image.grid = source->grid;
         image.data = source->data;
         image.w = source->w;
         image.h = source->h;
@@ -222,8 +223,9 @@ struct SwImageTask : SwTask
             if (!imagePrepare(image, transform, clipBox, curBox, renderer->mpool, tid)) goto err;
             if (image.method == SwImage::Method::Scaled) scaler.prepare(transform, curBox);
             valid = true;
-            if (clips.count > 0) {
-                if (!imageGenRle(image, curBox, renderer->mpool, tid, false)) goto err;
+            auto affine = image.grid && image.method == SwImage::Method::Texmap;
+            if (affine || clips.count > 0) {
+                if (!imageGenRle(image, curBox, renderer->mpool, tid, affine)) goto err;
                 if (image.rle) {
                     for (auto& p : clips) {
                         auto clipper = static_cast<SwTask*>(p);
@@ -429,6 +431,7 @@ bool SwRenderer::renderImage(RenderData data)
 
             if (image.method == SwImage::Method::Direct) return (image.rle ? rasterDirectRleImage : rasterDirectImage)(surface, image, bbox, opacity);
             if (image.method == SwImage::Method::Scaled) return (image.rle ? rasterScaledRleImage : rasterScaledImage)(surface, task->scaler, bbox, opacity);
+            if (image.grid) return rasterGridImage(surface, image, transform, bbox, opacity);
             if (!image.rle) return rasterTexmapPolygon(surface, image, transform, bbox, opacity);
 
             // create an intermediate buffer for RLE clipping.

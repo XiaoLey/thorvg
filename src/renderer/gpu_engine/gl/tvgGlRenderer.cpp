@@ -57,8 +57,12 @@ bool GlDrawable::prepare(RenderUpdateFlag& updateFlags, const Point& viewSize, u
 
 void GlImage::destroy(GlRenderer& renderer)
 {
-    if (texId && (stamp == renderer.textures.stamp))
-        renderer.disposeTexture(renderer.textures.release(surface, filter, texId));
+    if (texId && stamp == renderer.textures.stamp) {
+        if (tiles.empty()) renderer.disposeTexture(renderer.textures.release(surface, filter, texId));
+        for (auto& tile : tiles) renderer.disposeTexture(renderer.textures.release(tile.view, filter, tile.id));
+    }
+    tiles.clear();
+    texId = 0;
 }
 
 static bool _packGradientBlock(float* stopInfo, float* stopPoints, float* stopColors, const Fill::ColorStop* stops, uint32_t stopCnt, FillSpread spread, float alpha)
@@ -982,7 +986,8 @@ bool GlRenderer::renderImage(void* data)
     auto drawDepth = currentPass()->nextDrawDepth();
 
     auto nativeBlend = _nativeBlend(mBlendMethod);
-    if (currentPass()->fbo == &mRootTarget && nativeBlend && image->clips.empty() && image->geometry.viewport == vp) {
+    auto grid = image->surface->grid;
+    if (!grid && currentPass()->fbo == &mRootTarget && nativeBlend && image->clips.empty() && image->geometry.viewport == vp) {
         auto viewRegion = viewportRegion(vp, bbox);
         mSolidBatch.draw(*this, *image, drawDepth, viewRegion, viewRegion);
         return true;
@@ -990,24 +995,40 @@ bool GlRenderer::renderImage(void* data)
 
     if (!image->clips.empty()) drawClip(image->clips, bbox);
 
-    auto task = new GlRenderTask(mPrograms[GlPrograms::Image], nativeBlend ? mBlendMethod : BlendMethod::Normal);
-    task->setDrawDepth(drawDepth);
-    image->geometry.draw(task, &mGpuBuffer, RenderUpdateFlag::Image);
-
     bool complexBlend = beginComplexBlending(bbox, image->geometry.bounds());
     if (complexBlend) vp = currentPass()->getViewport();
-    task->setViewMatrix(currentPass()->getViewMatrix());
+    bbox.intersect(vp);
 
-    task->imageOpacity = image->opacity;
+    for (uint32_t i = 0; i < (grid ? grid->count : 1u); ++i) {
+        auto bounds = bbox;
+        auto id = image->texId;
+        if (grid) {
+            auto& r = grid->tiles[i].owner;
+            auto area = gpuTransformBounds({r.xMin, r.yMin, r.xMax, r.yMax}, image->geometry.matrix);
+            // Include partially covered pixels at the outer boundary.
+            bounds.intersect({area.xMin - 1, area.yMin - 1, area.xMax + 1, area.yMax + 1});
+            if (bounds.invalid()) continue;
+            id = image->tiles[i].id;
+        }
 
-    // texture id
-    task->addBindResource(GlBindingResource{0, image->texId, GlShaderUniform::Texture});
-
-    auto taskBounds = bbox;
-    taskBounds.intersect(vp);
-    task->setViewport(viewportRegion(vp, taskBounds));
-
-    currentPass()->addRenderTask(task);
+        auto program = mPrograms[grid ? GlPrograms::Grid : GlPrograms::Image];
+        auto task = new GlRenderTask(program, nativeBlend ? mBlendMethod : BlendMethod::Normal);
+        task->setDrawDepth(drawDepth);
+        image->geometry.draw(task, &mGpuBuffer, RenderUpdateFlag::Image);
+        task->setViewMatrix(currentPass()->getViewMatrix());
+        task->imageOpacity = image->opacity;
+        if (grid) {
+            auto& t = grid->tiles[i];
+            auto& r = t.owner;
+            float params[] = {float(r.xMin), float(r.yMin), float(r.xMax), float(r.yMax),
+                              float(grid->w), float(grid->h), float(t.x), float(t.y)};
+            task->addBindResource({0, GlShaderUniformBlock::Params, mGpuBuffer.getBufferId(),
+                                   mGpuBuffer.push(params, sizeof(params), true), sizeof(params)});
+        }
+        task->addBindResource({0, id, GlShaderUniform::Texture});
+        task->setViewport(viewportRegion(vp, bounds));
+        currentPass()->addRenderTask(task);
+    }
 
     if (complexBlend) {
         auto task = new GlRenderTask(mPrograms[GlPrograms::Stencil]);
@@ -1089,12 +1110,21 @@ RenderData GlRenderer::prepare(RenderSurface* surface, RenderData data, const Ma
 
     if (cacheStale || image->texId == 0 || image->surface != surface || image->filter != filter) {
         image->destroy(*this);
-        image->texId = textures.retain(mStateCache, surface, filter);
+        if (auto grid = surface->grid) {
+            image->tiles.reserve(grid->count);
+            for (uint32_t i = 0; i < grid->count; ++i) {
+                auto& view = grid->tiles[i].surface;
+                view.cs = surface->cs;
+                view.premultiplied = surface->premultiplied;
+                image->tiles.push(GlImage::Tile{&view, textures.retain(mStateCache, &view, filter)});
+            }
+            image->texId = image->tiles[0].id;
+        } else image->texId = textures.retain(mStateCache, surface, filter);
         image->surface = surface;
         image->filter = filter;
         image->stamp = textures.stamp;
         image->geometry = GlGeometry();
-    } else if (flags & RenderUpdateFlag::Image) {
+    } else if (!surface->grid && (flags & RenderUpdateFlag::Image)) {
         textures.upload(mStateCache, image->texId, surface, filter);
     }
 

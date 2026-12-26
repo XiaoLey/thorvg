@@ -91,6 +91,7 @@ struct GlPrograms
         RadialGradient,
         ConicGradient,
         Image,
+        Grid,
         Mask,
         Stencil = Mask + uint32_t(MaskMethod::Darken),
         Blit,

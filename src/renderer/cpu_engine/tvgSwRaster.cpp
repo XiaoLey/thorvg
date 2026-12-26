@@ -184,6 +184,53 @@ static inline uint32_t _lerpTexel(uint32_t a, uint32_t b, uint16_t w)
     return ((rb >> 8) & mask) | (ag & ~mask);
 }
 
+// Rasterize one outer outline for the entire grid. The bilinear neighbours
+// reside in the shared row storage even when they straddle texture tiles.
+bool rasterGridImage(SwSurface* surface, const SwImage& image, const Matrix& transform, const RenderRegion& bbox, uint8_t opacity)
+{
+    Matrix inv;
+    if (!image.rle || !inverse(&transform, &inv)) return false;
+    auto matte = _compositing(surface) && _matting(surface);
+    auto alpha = matte ? surface->alpha(surface->compositor->method) : nullptr;
+    for (auto& span : image.rle->spans) {
+        int32_t start, len;
+        if (!span.fetch(bbox, start, len)) continue;
+        auto coverage = MULTIPLY(span.coverage, opacity);
+        for (auto x = start; x < start + len; ++x) {
+            auto uv = Point{float(x) + 0.5f, float(span.y) + 0.5f} * inv;
+            auto u = tvg::clamp(uv.x - image.grid->x - 0.5f, 0.0f, float(image.w - 1));
+            auto v = tvg::clamp(uv.y - image.grid->y - 0.5f, 0.0f, float(image.h - 1));
+            auto i = uint32_t(u), j = uint32_t(v);
+            auto src = image.buf32[size_t(j) * image.stride + i];
+            if (image.filter == FilterMethod::Bilinear) {
+                auto row = image.buf32 + size_t(j) * image.stride;
+                auto next = j + 1 < image.h ? row + image.stride : row;
+                auto right = std::min(i + 1, image.w - 1);
+                auto w = uint16_t((u - i) * 256 + 0.5f);
+                src = _lerpTexel(_lerpTexel(src, row[right], w), _lerpTexel(next[i], next[right], w),
+                                 uint16_t((v - j) * 256 + 0.5f));
+            } else src = image.buf32[size_t(v + 0.5f) * image.stride + uint32_t(u + 0.5f)];
+            auto a = coverage;
+            if (matte) {
+                auto& mask = surface->compositor->image;
+                a = MULTIPLY(a, alpha(mask.buf8 + (span.y * mask.stride + x) * mask.channelSize));
+            }
+            auto offset = span.y * surface->stride + x;
+            if (surface->channelSize == 1) surface->buf8[offset] = MULTIPLY(A(src), a);
+            else {
+                auto& dst = surface->buf32[offset];
+                if (_blending(surface)) {
+                    dst = INTERPOLATE(surface->blender(surface, UNPREMULTIPLY(src) | 0xff000000, dst), dst, MULTIPLY(a, A(src)));
+                } else {
+                    if (a < 255) src = ALPHA_BLEND(src, a);
+                    dst = src + ALPHA_BLEND(dst, IA(src));
+                }
+            }
+        }
+    }
+    return true;
+}
+
 inline uint32_t SwImageScaler::sample(Row& row) const
 {
     const auto& column = *row.column++;

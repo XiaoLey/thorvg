@@ -37,6 +37,7 @@ extern const char* STR_CONIC_GRADIENT_BLOCK;
 extern const char* STR_CONIC_GRADIENT_FUNCTIONS;
 extern const char* IMAGE_VERT_SHADER;
 extern const char* IMAGE_FRAG_SHADER;
+extern const char* GRID_FRAG_SHADER;
 extern const char* MASK_VERT_SHADER;
 extern const char* MASK_ALPHA_FRAG_SHADER;
 extern const char* MASK_INV_ALPHA_FRAG_SHADER;

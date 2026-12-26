@@ -209,10 +209,14 @@ void GlGeometry::tesselateImage(const RenderSurface* image)
     fill.vertex.reserve(4 * 2);
     fill.index.reserve(6);
 
+    // Every tile uses the same outer edges and interpolation plane. This
+    // also keeps multisample coverage identical at rotated image edges.
+    auto w = image->grid ? image->grid->w : image->w;
+    auto h = image->grid ? image->grid->h : image->h;
     auto leftTop = Point{0.f, 0.f} * matrix;
-    auto leftBottom = Point{0.f, float(image->h)} * matrix;
-    auto rightTop = Point{float(image->w), 0.f} * matrix;
-    auto rightBottom = Point{float(image->w), float(image->h)} * matrix;
+    auto leftBottom = Point{0.f, float(h)} * matrix;
+    auto rightTop = Point{float(w), 0.f} * matrix;
+    auto rightBottom = Point{float(w), float(h)} * matrix;
 
     auto appendVertex = [&](const Point& pt, float u, float v) {
         fill.vertex.push(pt);
@@ -232,7 +236,9 @@ void GlGeometry::tesselateImage(const RenderSurface* image)
     fill.index.push(1);
     fill.index.push(3);
 
-    fillBBox = gpuTransformBounds(RenderRegion{0, 0, int32_t(image->w), int32_t(image->h)}, matrix);
+    auto x = image->grid ? int32_t(image->grid->x) : 0;
+    auto y = image->grid ? int32_t(image->grid->y) : 0;
+    fillBBox = gpuTransformBounds({x, y, x + int32_t(image->w), y + int32_t(image->h)}, matrix);
 }
 
 void GlGeometry::draw(GlRenderTask* task, GlStageBuffer* gpuBuffer, RenderUpdateFlag flag) const

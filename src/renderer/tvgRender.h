@@ -83,6 +83,7 @@ struct RenderSurface
         uint32_t* buf32;            //for explicit 32bits channels
         uint8_t*  buf8;             //for explicit 8bits grayscale
     };
+    const struct RenderImageGrid* grid = nullptr;
     Key key;                        //a reserved lock for the thread safety
     uint32_t stride = 0;
     uint32_t w = 0, h = 0;
@@ -94,6 +95,23 @@ struct RenderSurface
     RenderSurface() = default;
     RenderSurface(const RenderSurface* rhs);
     void setup(pixel_t* data, uint32_t stride, uint32_t w, uint32_t h, uint8_t channelSize, ColorSpace cs);
+};
+
+// Strided views share the decoded pixels. Owner rectangles are half-open
+// in global grid coordinates and exclude the filtering halo.
+struct RenderImageTile
+{
+    RenderSurface surface;
+    Region owner;
+    uint32_t x, y;
+};
+
+struct RenderImageGrid
+{
+    uint32_t w, h, x, y, count;
+    RenderImageTile* tiles = nullptr;
+
+    ~RenderImageGrid() { delete[] tiles; }
 };
 
 struct RenderCompositor
