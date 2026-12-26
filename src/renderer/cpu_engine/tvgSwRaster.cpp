@@ -198,6 +198,9 @@ bool rasterGridImage(SwSurface* surface, const SwImage& image, const Matrix& tra
         auto coverage = MULTIPLY(span.coverage, opacity);
         for (auto x = start; x < start + len; ++x) {
             auto uv = Point{float(x) + 0.5f, float(span.y) + 0.5f} * inv;
+            if ((image.grid->x && uv.x < image.grid->x) || (image.grid->y && uv.y < image.grid->y) ||
+                (image.grid->x + image.w < image.grid->w && uv.x >= image.grid->x + image.w) ||
+                (image.grid->y + image.h < image.grid->h && uv.y >= image.grid->y + image.h)) continue;
             auto u = tvg::clamp(uv.x - image.grid->x - 0.5f, 0.0f, float(image.w - 1));
             auto v = tvg::clamp(uv.y - image.grid->y - 0.5f, 0.0f, float(image.h - 1));
             auto i = uint32_t(u), j = uint32_t(v);

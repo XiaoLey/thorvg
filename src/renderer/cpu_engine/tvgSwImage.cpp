@@ -39,6 +39,13 @@ static SwOutline* _genOutline(SwImage& image, SwMpool* mpool, unsigned tid)
 
     auto x = image.grid ? float(image.grid->x) : 0.0f;
     auto y = image.grid ? float(image.grid->y) : 0.0f;
+    // A rotated crop must use the same rasterized outer edges as the
+    // original grid. Reconstructing a shorter edge changes RLE coverage.
+    if (image.grid && image.method == SwImage::Method::Texmap) {
+        x = y = 0.0f;
+        w = float(image.grid->w);
+        h = float(image.grid->h);
+    }
     path.moveTo({x, y});
     path.lineTo({x + w, y});
     path.lineTo({x + w, y + h});
