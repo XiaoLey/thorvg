@@ -175,6 +175,15 @@ static inline void _rasterPixel8(uint8_t *dst, uint8_t val, uint32_t offset, int
 /* Image Sampling                                                       */
 /************************************************************************/
 
+// Keep both endpoints exact and round each lane independently.
+static inline uint32_t _lerpTexel(uint32_t a, uint32_t b, uint16_t w)
+{
+    constexpr auto mask = 0x00ff00ffu;
+    auto rb = ((a & mask) * (256 - w) + (b & mask) * w + 0x00800080u);
+    auto ag = (((a >> 8) & mask) * (256 - w) + ((b >> 8) & mask) * w + 0x00800080u);
+    return ((rb >> 8) & mask) | (ag & ~mask);
+}
+
 inline uint32_t SwImageScaler::sample(Row& row) const
 {
     const auto& column = *row.column++;
@@ -183,9 +192,9 @@ inline uint32_t SwImageScaler::sample(Row& row) const
     if (radius) return rasterDownScaler(row.src + x, image.stride, column.width, row.height, radius / 2 + 1);
 
     auto next = std::min(x + 1, image.w - 1);
-    auto top = INTERPOLATE(row.src[next], row.src[x], column.weight);
-    auto bottom = INTERPOLATE(row.next[next], row.next[x], column.weight);
-    return INTERPOLATE(bottom, top, row.weight);
+    auto top = _lerpTexel(row.src[x], row.src[next], column.weight);
+    auto bottom = _lerpTexel(row.next[x], row.next[next], column.weight);
+    return _lerpTexel(top, bottom, row.weight);
 }
 
 /************************************************************************/

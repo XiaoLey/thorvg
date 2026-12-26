@@ -301,7 +301,7 @@ struct SwImageScaler
         uint32_t x;
         union {
             uint32_t width;  // clipped downsampling window.
-            uint8_t weight;  // horizontal bilinear weight.
+            uint16_t weight;  // horizontal bilinear weight in [0, 256].
         };
     };
 
@@ -312,7 +312,7 @@ struct SwImageScaler
         const uint32_t* src, *next;
         union {
             uint32_t height;
-            uint8_t weight;
+            uint16_t weight;
         };
     };
 
@@ -326,13 +326,10 @@ struct SwImageScaler
 
     bool coord(int32_t pos, float scale, float offset, uint32_t size, float& coord) const
     {
-        if (image.filter == FilterMethod::Bilinear) {
-            coord = pos * scale + offset - 0.49f;
-            return coord > -0.5f && uint32_t(coord + 0.5f) < size;
-        } else {
-            coord = (pos + 0.5f) * scale + offset;
-            return coord >= 0.0f && coord < size;
-        }
+        auto center = (pos + 0.5f) * scale + offset;
+        if (!(center >= 0.0f && center < float(size))) return false;
+        coord = image.filter == FilterMethod::Bilinear ? std::max(0.0f, center - 0.5f) : center;
+        return true;
     }
 
     void prepare(const Matrix& transform, const RenderRegion& bbox);

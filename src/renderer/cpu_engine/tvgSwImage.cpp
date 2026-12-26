@@ -80,7 +80,7 @@ void SwImageScaler::prepare(const Matrix& transform, const RenderRegion& bbox)
             column.x = column.x > radius ? column.x - radius : 0;
             column.width = end - column.x;
         } else {
-            column.weight = sx > 0.0f ? uint8_t((sx - column.x) * 255.0f) : 0;
+            column.weight = uint16_t((sx - column.x) * 256.0f + 0.5f);
         }
     }
 }
@@ -101,7 +101,7 @@ bool SwImageScaler::row(int32_t x, int32_t y, Row& row) const
         row.src = image.buf32 + ry * image.stride;
         if (image.filter == FilterMethod::Bilinear) {
             row.next = ry + 1 < image.h ? row.src + image.stride : row.src;
-            row.weight = sy > 0.0f ? uint8_t((sy - ry) * 255.0f) : 0;
+            row.weight = uint16_t((sy - ry) * 256.0f + 0.5f);
         }
     }
     return true;
@@ -110,7 +110,8 @@ bool SwImageScaler::row(int32_t x, int32_t y, Row& row) const
 bool imagePrepare(SwImage& image, const Matrix& transform, const RenderRegion& clipBox, RenderRegion& renderBox, SwMpool* mpool, unsigned tid)
 {
     if (tvg::zero(transform.e12) && tvg::zero(transform.e21)) {  // axis-aligned
-        if (tvg::equal(transform.e11, 1.0f) && tvg::equal(transform.e22, 1.0f)) {
+        if (tvg::equal(transform.e11, 1.0f) && tvg::equal(transform.e22, 1.0f) &&
+            truncf(transform.e13) == transform.e13 && truncf(transform.e23) == transform.e23) {
             image.method = SwImage::Method::Direct;
             image.ox = -static_cast<int32_t>(nearbyint(transform.e13));
             image.oy = -static_cast<int32_t>(nearbyint(transform.e23));
