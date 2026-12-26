@@ -459,6 +459,42 @@ Result LottieImageManager::policy(const ImagePolicy& value)
 }
 
 
+// Re-evaluate a successful, image-only frame from its live scene. It still
+// pins every referenced grid. A failed or degraded request must be retried:
+// releasing an external duplicate may have made space since the last draw.
+bool LottieImageManager::repeat(const ImagePolicy& request)
+{
+    if (!impl->active || !request.enabled || !impl->comp || impl->reportList.empty() ||
+        impl->blocking != ImageIssue::None) return false;
+    const auto& policy = impl->policy;
+    if (policy.width != request.width || policy.height != request.height || policy.quality != request.quality ||
+        policy.imageBudget != request.imageBudget || policy.totalBudget != request.totalBudget ||
+        policy.deviceBudget != request.deviceBudget || policy.temporaryBudget != request.temporaryBudget ||
+        policy.maxTextureSize != (request.maxTextureSize ? request.maxTextureSize : 16384)) return false;
+    const auto& a = policy.visible;
+    const auto& b = request.visible;
+    if (a.xMin != b.xMin || a.xMax != b.xMax || a.yMin != b.yMin || a.yMax != b.yMax) return false;
+    const auto& x = policy.transform;
+    const auto& y = request.transform;
+    if (x.e11 != y.e11 || x.e12 != y.e12 || x.e13 != y.e13 || x.e21 != y.e21 || x.e22 != y.e22 ||
+        x.e23 != y.e23 || x.e31 != y.e31 || x.e32 != y.e32 || x.e33 != y.e33) return false;
+
+    for (auto child : impl->comp->root->children) {
+        auto layer = static_cast<LottieLayer*>(child);
+        if (layer->type != LottieLayer::Image || !layer->effects.empty() || !layer->masks.empty() ||
+            layer->matteTarget || layer->matteSrc) return false;
+    }
+    for (const auto& report : impl->reportList) {
+        if (report.issue != ImageIssue::None && report.issue != ImageIssue::CacheHit) return false;
+    }
+    for (auto& report : impl->reportList) {
+        report.issue = ImageIssue::CacheHit;
+        report.temporaryPeak = 0;
+    }
+    return true;
+}
+
+
 void LottieImageManager::missing(uint32_t asset, int32_t layer)
 {
     impl->record(nullptr, layer, 0, 0, nullptr, 0, ImageIssue::Corrupt);

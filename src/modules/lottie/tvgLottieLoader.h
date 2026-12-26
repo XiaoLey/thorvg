@@ -94,7 +94,7 @@ struct LottieLoader : AnimLoader, Task
     float volume();
     Result staticColorFallback(bool enable);
     bool staticColorUsed();
-    Result imagePolicy(const tvg::LottieAnimation::ImagePolicy& value);
+    Result imagePolicy(const tvg::LottieAnimation::ImagePolicy& value, bool& reused);
     tvg::LottieAnimation::ImageIssue imageIssue() const;
     Result imageResult() const;
     uint32_t imageReports() const;

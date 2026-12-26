@@ -586,10 +586,16 @@ bool LottieLoader::staticColorUsed()
 }
 
 
-Result LottieLoader::imagePolicy(const tvg::LottieAnimation::ImagePolicy& value)
+Result LottieLoader::imagePolicy(const tvg::LottieAnimation::ImagePolicy& value, bool& reused)
 {
     // Join already submitted work without evaluating a superseded policy.
     done();
+    reused = false;
+    if (comp && !build && !comp->expressions && !comp->issueCount && !builder.tween.active &&
+        !builder.resolver && !builder.audioResolver.func && !cancelled.load() && images.repeat(value)) {
+        reused = true;
+        return Result::Success;
+    }
     auto result = images.policy(value);
     if (result != Result::Success) return result;
     if (comp) {

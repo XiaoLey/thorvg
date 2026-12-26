@@ -21,6 +21,7 @@ struct LottieImageManager
     ~LottieImageManager();
 
     tvg::Result policy(const tvg::LottieAnimation::ImagePolicy& value);
+    bool repeat(const tvg::LottieAnimation::ImagePolicy& value);
     void prune();
     void missing(uint32_t asset, int32_t layer);
     bool enabled() const;

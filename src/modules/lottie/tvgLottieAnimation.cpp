@@ -198,10 +198,11 @@ Result LottieAnimation::imagePolicy(const ImagePolicy& value) noexcept
     if (picture->loader) {
         auto loader = picture->fetch<LottieLoader>(FileType::Lot);
         if (!loader) return Result::InsufficientCondition;
-        auto result = loader->imagePolicy(value);
+        bool reused = false;
+        auto result = loader->imagePolicy(value, reused);
         if (result != Result::Success) return result;
         // Even a paused animation must enter PictureImpl::load() on the next update.
-        picture->impl.mark(RenderUpdateFlag::Children);
+        if (!reused) picture->impl.mark(RenderUpdateFlag::Children);
     } else {
         // Validate before load too; an invalid update leaves the previous
         // snapshot untouched and is reported synchronously.
