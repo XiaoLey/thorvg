@@ -82,10 +82,10 @@ struct Context
 
     ~Context()
     {
-        if (wglGetCurrentContext() == gl) CHECK(wglMakeCurrent(nullptr, nullptr));
-        CHECK(wglDeleteContext(gl));
-        ReleaseDC(window, dc);
-        DestroyWindow(window);
+        if (gl && wglGetCurrentContext() == gl) CHECK(wglMakeCurrent(nullptr, nullptr));
+        if (gl) CHECK(wglDeleteContext(gl));
+        if (dc) ReleaseDC(window, dc);
+        if (window) DestroyWindow(window);
     }
 };
 Context* current = nullptr;
@@ -485,6 +485,188 @@ void invalidInputs()
     CHECK(json == copy);
 }
 
+void repeatedPolicy(bool gl)
+{
+    auto data = sample("order6");
+    auto p = policy(200, 100);
+    Player a(data, p, gl);
+    auto ref = a.draw(2);
+    CHECK(ref[50] >> 24);
+    for (unsigned j = 0; j < 100; ++j) {
+        p.maxTextureSize = j % 2 ? 0 : 16384;
+        a.update(p);
+        equalPixels(ref, a.draw(2), p.width);
+        auto r = a.report();
+        CHECK(r.frame == 2 && r.issue == Issue::CacheHit && !r.temporaryPeak && r.bytes == 20000);
+    }
+
+    auto smaller = p;
+    smaller.transform.e11 = smaller.transform.e22 = 0.5f;
+    a.update(smaller);
+    a.update(smaller);  // a pending change must survive a repeated assignment
+    a.draw(2);
+    CHECK(a.report().decodedWidth == 50);
+    auto invalid = smaller;
+    invalid.transform.e33 = 0.99999994f;
+    CHECK(a.anim->imagePolicy(invalid) == Result::InvalidArguments);
+    a.update(p);
+    equalPixels(ref, a.draw(2), p.width);
+    a.update(p);
+    equalPixels(Player(data, p, gl).draw(1), a.draw(1), p.width);
+
+    auto slots = policy(65, 37);
+    Player slot(sample("slot"), slots, gl);
+    auto original = slot.draw();
+    auto id = slot.anim->gen(sample("slot2").c_str());
+    CHECK(id);
+    OK(slot.anim->apply(id));
+    slot.update(slots);
+    auto changed = slot.draw();
+    CHECK(changed != original);
+    slot.update(slots);
+    equalPixels(changed, slot.draw(), slots.width);
+    OK(slot.anim->apply(0));
+    slot.update(slots);
+    equalPixels(original, slot.draw(), slots.width);
+    OK(slot.anim->del(id));
+}
+
+void snapshots(bool gl)
+{
+    auto data = sample("order6");
+    auto p = policy(200, 100);
+    p.totalBudget = 80000;
+    for (bool reverse : {false, true}) {
+        Player copies(data, p, gl);
+        OK(copies.canvas->remove());
+        Pixels ref;
+        Paint* keep = nullptr;
+        {
+            Player owner(data, p, gl);
+            ref = owner.draw(2);
+            auto first = owner.anim->picture()->duplicate();
+            CHECK(first);
+            auto second = first->duplicate();
+            CHECK(second);
+            keep = reverse ? first : second;
+            OK(copies.canvas->add(first));
+            OK(copies.canvas->add(second));
+            equalPixels(ref, copies.draw(), p.width);
+            OK(copies.canvas->remove(reverse ? second : first));
+            equalPixels(ref, copies.draw(), p.width);
+            owner.draw(1, Result::FailedAllocation);
+            CHECK(owner.report().issue == Issue::BudgetExceeded);
+            equalPixels(ref, copies.draw(), p.width);
+        }
+        equalPixels(ref, copies.draw(), p.width);
+        OK(copies.canvas->remove(keep));
+    }
+
+    Player owner(data, p, gl);
+    owner.draw(2);
+    Player copies(data, p, gl);
+    OK(copies.canvas->remove());
+    OK(copies.canvas->add(owner.anim->picture()->duplicate()));
+    copies.draw();
+    owner.draw(1, Result::FailedAllocation);
+    OK(copies.canvas->remove());
+    owner.update(p);  // the last external consumer is gone, retry unchanged limits
+    equalPixels(Player(data, p, gl).draw(1), owner.draw(1), p.width);
+}
+
+#ifdef TVG_TEST_WGL
+void programVariants()
+{
+    Player a(sample("order6"), policy(200, 100), true);
+    OK(a.canvas->remove());
+    Fill::ColorStop stops[] = {{0.0f, 255, 0, 0, 255}, {1.0f, 0, 0, 255, 255}};
+    for (unsigned i = 0; i < 4; ++i) {
+        auto shape = Shape::gen();
+        OK(shape->appendRect(0, 0, 200, 100));
+        if (i == 0) OK(shape->fill(255, 255, 255));
+        else {
+            Fill* gradient = nullptr;
+            if (i == 1) {
+                auto g = LinearGradient::gen();
+                OK(g->linear(0, 0, 200, 0));
+                gradient = g;
+            } else if (i == 2) {
+                auto g = RadialGradient::gen();
+                OK(g->radial(100, 50, 100, 100, 50, 0));
+                gradient = g;
+            } else {
+                auto g = ConicGradient::gen();
+                OK(g->conic(100, 50));
+                gradient = g;
+            }
+            OK(gradient->colorStops(stops, 2));
+            OK(shape->fill(gradient));
+        }
+        OK(a.canvas->add(shape));
+        auto ref = a.draw();
+        CHECK(ref[50 * 200 + 25] >> 24);
+        if (i) CHECK(ref[50 * 200 + 25] != ref[50 * 200 + 100]);
+        equalPixels(ref, a.draw(), 200);
+        OK(a.canvas->remove());
+    }
+    for (unsigned i = 1; i <= unsigned(MaskMethod::Darken); ++i) {
+        auto shape = Shape::gen();
+        OK(shape->appendRect(0, 0, 200, 100));
+        OK(shape->fill(255, 0, 0, 180));
+        auto mask = Shape::gen();
+        OK(mask->appendCircle(80, 50, 40, 40));
+        OK(mask->fill(255, 255, 255, 120));
+        OK(shape->mask(mask, MaskMethod(i)));
+        OK(a.canvas->add(shape));
+        auto ref = a.draw();
+        CHECK(std::any_of(ref.begin(), ref.end(), [](uint32_t pixel) { return pixel >> 24; }));
+        equalPixels(ref, a.draw(), 200);
+        OK(a.canvas->remove());
+    }
+}
+
+void lostContext(Context& original)
+{
+    for (unsigned phase = 0; phase < 3; ++phase) {
+        auto p2 = policy(200, 100);
+        Player survivor(sample("order6"), p2, true);
+        auto ref = survivor.draw(2);
+        Context other;
+        current = &other;
+        auto p = policy();
+        p.maxTextureSize = 64;
+        {
+            Player a(sample("blur6"), p, true);
+            a.draw();
+            if (phase) {
+                OK(a.canvas->update());
+                OK(a.canvas->draw(true));
+                if (phase == 2) OK(a.canvas->sync());
+            }
+            CHECK(wglMakeCurrent(nullptr, nullptr));
+            CHECK(wglDeleteContext(other.gl));
+            other.gl = nullptr;
+            if (phase == 2) {
+                CHECK(ReleaseDC(other.window, other.dc));
+                CHECK(DestroyWindow(other.window));
+                other.dc = nullptr;
+                other.window = nullptr;
+            }
+            a.tex = a.fbo = 0;  // GL retired both along with the old context
+            CHECK(wglMakeCurrent(original.dc, original.gl));
+            current = &original;
+            if (phase == 1) CHECK(a.canvas->sync() != Result::Success);
+            else CHECK(a.canvas->update() == Result::InsufficientCondition);
+        }
+        CHECK(wglMakeCurrent(original.dc, original.gl));
+        CHECK(glGetError() == GL_NO_ERROR);
+        equalPixels(ref, survivor.draw(2), p2.width);
+        Player fresh(sample("blur6"), p, true);
+        CHECK(fresh.draw()[85 * p.width + 220] >> 24);
+    }
+}
+#endif
+
 void stress(unsigned count)
 {
     auto data = sample("order6");
@@ -515,6 +697,8 @@ int main(int argc, char** argv)
     limits(false);
     geometry(false);
     instances();
+    repeatedPolicy(false);
+    snapshots(false);
     invalidInputs();
     stress(2);
     stress(4);
@@ -527,6 +711,10 @@ int main(int argc, char** argv)
         limits(true);
         geometry(true);
         contexts(context);
+        repeatedPolicy(true);
+        snapshots(true);
+        programVariants();
+        lostContext(context);
         std::puts("WGL passed");
     }
 #endif
