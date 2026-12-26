@@ -353,22 +353,35 @@ const char* IMAGE_FRAG_SHADER = TVG_COMPOSE_SHADER(
    }                                                                                        \n
 );
 
-// Keep the outer polygon for MSAA. Internal boundaries select a single
-// texture at the fragment center, without applying a second coverage mask.
+// Integrate a pixel footprint along a source axis. The projected square
+// has a trapezoidal distribution, triangular when both slopes are equal.
+// Evaluate the outer coverage once, before blending overlapping layers.
 const char* GRID_FRAG_SHADER = TVG_COMPOSE_SHADER(
-    uniform sampler2D uTexture;                                                             \n
-    layout(std140) uniform Params { vec4 owner; vec4 grid; };                               \n
-    in vec2 vUV;                                                                            \n
-    flat in float vOpacity;                                                                 \n
-    out vec4 FragColor;                                                                     \n
-    void main()                                                                             \n
-    {                                                                                       \n
-        vec2 p = vUV * grid.xy;                                                             \n
-        vec2 cell = clamp(floor(p), vec2(0.0), grid.xy - 1.0);                              \n
+    uniform sampler2D uTexture;                                                         \n
+    layout(std140) uniform Params { vec4 owner; vec4 grid; vec4 rowX; vec4 rowY; };     \n
+    flat in float vOpacity;                                                             \n
+    out vec4 FragColor;                                                                 \n
+    float area(float d, vec2 slope)                                                     \n
+    {                                                                                   \n
+        float a = max(abs(slope.x), abs(slope.y));                                      \n
+        float b = min(abs(slope.x), abs(slope.y));                                      \n
+        float x = (a + b) * 0.5 - abs(d);                                               \n
+        if (x <= 0.0) return step(0.0, d);                                              \n
+        float tail = x < b ? (x * x) / (2.0 * a * b) : (x - b * 0.5) / a;              \n
+        return d < 0.0 ? tail : 1.0 - tail;                                             \n
+    }                                                                                   \n
+    void main()                                                                         \n
+    {                                                                                   \n
+        vec3 dst = vec3(rowX.w + gl_FragCoord.x, rowY.w - gl_FragCoord.y, 1.0);         \n
+        vec2 p = vec2(dot(dst, rowX.xyz), dot(dst, rowY.xyz));                          \n
+        vec2 cell = clamp(floor(p), vec2(0.0), grid.xy - 1.0);                          \n
         if (any(lessThan(cell, owner.xy)) || any(greaterThanEqual(cell, owner.zw))) discard; \n
-        vec2 local = roundEven(p * 256.0) / 256.0 - grid.zw;                                \n
-        FragColor = texture(uTexture, local / vec2(textureSize(uTexture, 0))) * vOpacity / 255.0; \n
-    }                                                                                       \n
+        float x = area(p.x, rowX.xy) + area(grid.x - p.x, rowX.xy) - 1.0;               \n
+        float y = area(p.y, rowY.xy) + area(grid.y - p.y, rowY.xy) - 1.0;               \n
+        if (x <= 0.0 || y <= 0.0) discard;                                              \n
+        vec2 local = roundEven(p * 256.0) / 256.0 - grid.zw;                            \n
+        FragColor = texture(uTexture, local / vec2(textureSize(uTexture, 0))) * (x * y * vOpacity / 255.0); \n
+    }                                                                                   \n
 );
 
 const char* MASK_VERT_SHADER = TVG_COMPOSE_SHADER(

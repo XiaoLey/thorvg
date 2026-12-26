@@ -209,8 +209,7 @@ void GlGeometry::tesselateImage(const RenderSurface* image)
     fill.vertex.reserve(4 * 2);
     fill.index.reserve(6);
 
-    // Every tile uses the same outer edges and interpolation plane. This
-    // also keeps multisample coverage identical at rotated image edges.
+    // Keep the full quad for hit testing and complex blend stencils.
     auto w = image->grid ? image->grid->w : image->w;
     auto h = image->grid ? image->grid->h : image->h;
     auto leftTop = Point{0.f, 0.f} * matrix;

@@ -1014,14 +1014,25 @@ bool GlRenderer::renderImage(void* data)
         auto program = mPrograms[grid ? GlPrograms::Grid : GlPrograms::Image];
         auto task = new GlRenderTask(program, nativeBlend ? mBlendMethod : BlendMethod::Normal);
         task->setDrawDepth(drawDepth);
-        image->geometry.draw(task, &mGpuBuffer, RenderUpdateFlag::Image);
+        if (grid) {
+            // Integer-aligned bounds avoid resolving a partially covered MSAA
+            // edge twice. The shader evaluates coverage in global texel space.
+            float vertices[] = {float(bounds.xMin), float(bounds.yMin), float(bounds.xMin), float(bounds.yMax),
+                                float(bounds.xMax), float(bounds.yMin), float(bounds.xMax), float(bounds.yMax)};
+            auto offset = mGpuBuffer.push(vertices, sizeof(vertices));
+            task->addVertexLayout({0, 2, sizeof(Point), offset, GL_FLOAT, GL_FALSE, mGpuBuffer.getBufferId()});
+            task->setDrawRange(mGpuBuffer.pushIndex(const_cast<uint32_t*>(RECT_INDEX), sizeof(RECT_INDEX)), RECT_INDEX_COUNT);
+        } else image->geometry.draw(task, &mGpuBuffer, RenderUpdateFlag::Image);
         task->setViewMatrix(currentPass()->getViewMatrix());
         task->imageOpacity = image->opacity;
         if (grid) {
             auto& t = grid->tiles[i];
             auto& r = t.owner;
+            const auto& inv = image->geometry.itransform();
             float params[] = {float(r.xMin), float(r.yMin), float(r.xMax), float(r.yMax),
-                              float(grid->w), float(grid->h), float(t.x), float(t.y)};
+                              float(grid->w), float(grid->h), float(t.x), float(t.y),
+                              inv.e11, inv.e12, inv.e13, float(vp.xMin),
+                              inv.e21, inv.e22, inv.e23, float(vp.yMax)};
             task->addBindResource({0, GlShaderUniformBlock::Params, mGpuBuffer.getBufferId(),
                                    mGpuBuffer.push(params, sizeof(params), true), sizeof(params)});
         }
