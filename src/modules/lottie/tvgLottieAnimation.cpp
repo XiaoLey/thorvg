@@ -201,7 +201,7 @@ Result LottieAnimation::imagePolicy(const ImagePolicy& value) noexcept
         bool reused = false;
         auto result = loader->imagePolicy(value, reused);
         if (result != Result::Success) return result;
-        // Even a paused animation must enter PictureImpl::load() on the next update.
+        // A changed or retried policy must reach PictureImpl::load() even while paused.
         if (!reused) picture->impl.mark(RenderUpdateFlag::Children);
     } else {
         // Validate before load too; an invalid update leaves the previous

@@ -136,7 +136,9 @@ struct TVG_API LottieAnimation final : Animation
      *  validated synchronously and invalid input leaves the previous policy
      *  untouched. Calling it after load waits for pending work, keeps private
      *  variants whose grid, coverage and limits remain compatible, and
-     *  forces the current frame to be evaluated again even when unchanged.
+     *  evaluates the current frame again. An identical request can reuse
+     *  a complete image-only frame when all its inputs are unchanged.
+     *  Failed and degraded requests are always retried.
      *  Static PNG (all standard color types/depths, non-interlaced) and
      *  baseline/progressive JPEG are covered. Other embedded formats and
      *  external resolver paths are reported as Unsupported rather than
