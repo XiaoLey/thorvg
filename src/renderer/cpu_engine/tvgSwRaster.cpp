@@ -175,13 +175,25 @@ static inline void _rasterPixel8(uint8_t *dst, uint8_t val, uint32_t offset, int
 /* Image Sampling                                                       */
 /************************************************************************/
 
-// Keep both endpoints exact and round each lane independently.
-static inline uint32_t _lerpTexel(uint32_t a, uint32_t b, uint16_t w)
+// Keep all four channels in independent 16-bit lanes until the final
+// sample. Even the largest rounded sum, 255 * 256 + 128, fits one lane.
+static inline uint64_t _expandTexel(uint32_t pixel)
 {
-    constexpr auto mask = 0x00ff00ffu;
-    auto rb = ((a & mask) * (256 - w) + (b & mask) * w + 0x00800080u);
-    auto ag = (((a >> 8) & mask) * (256 - w) + ((b >> 8) & mask) * w + 0x00800080u);
-    return ((rb >> 8) & mask) | (ag & ~mask);
+    return (pixel | (uint64_t(pixel) << 24)) & 0x00ff00ff00ff00ffull;
+}
+
+static inline uint64_t _lerpTexel(uint64_t a, uint64_t b, uint16_t w)
+{
+    return ((a * (256 - w) + b * w + 0x0080008000800080ull) >> 8) & 0x00ff00ff00ff00ffull;
+}
+
+static inline uint32_t _bilinear(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint16_t x, uint16_t y)
+{
+    if (((a ^ b) | (a ^ c) | (a ^ d)) == 0) return a;
+    auto top = _lerpTexel(_expandTexel(a), _expandTexel(b), x);
+    auto bottom = _lerpTexel(_expandTexel(c), _expandTexel(d), x);
+    auto result = _lerpTexel(top, bottom, y);
+    return uint32_t(result | (result >> 24));
 }
 
 // Rasterize one outer outline for the entire grid. The bilinear neighbours
@@ -210,8 +222,7 @@ bool rasterGridImage(SwSurface* surface, const SwImage& image, const Matrix& tra
                 auto next = j + 1 < image.h ? row + image.stride : row;
                 auto right = std::min(i + 1, image.w - 1);
                 auto w = uint16_t((u - i) * 256 + 0.5f);
-                src = _lerpTexel(_lerpTexel(src, row[right], w), _lerpTexel(next[i], next[right], w),
-                                 uint16_t((v - j) * 256 + 0.5f));
+                src = _bilinear(src, row[right], next[i], next[right], w, uint16_t((v - j) * 256 + 0.5f));
             } else src = image.buf32[size_t(v + 0.5f) * image.stride + uint32_t(u + 0.5f)];
             auto a = coverage;
             if (matte) {
@@ -242,9 +253,7 @@ inline uint32_t SwImageScaler::sample(Row& row) const
     if (radius) return rasterDownScaler(row.src + x, image.stride, column.width, row.height, radius / 2 + 1);
 
     auto next = std::min(x + 1, image.w - 1);
-    auto top = _lerpTexel(row.src[x], row.src[next], column.weight);
-    auto bottom = _lerpTexel(row.next[x], row.next[next], column.weight);
-    return _lerpTexel(top, bottom, row.weight);
+    return _bilinear(row.src[x], row.src[next], row.next[x], row.next[next], column.weight, row.weight);
 }
 
 /************************************************************************/
