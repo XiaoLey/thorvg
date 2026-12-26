@@ -4,6 +4,7 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <new>
@@ -55,7 +56,8 @@ struct GridLoader : RawLoader
 {
     RenderImageGrid grid;
 
-    bool init(const TilePlan& plan, uint32_t gridW, uint32_t gridH, uint32_t x0, uint32_t y0)
+    bool init(const TilePlan& plan, uint32_t gridW, uint32_t gridH, uint32_t x0, uint32_t y0,
+              const std::atomic<bool>* cancelled)
     {
         grid.w = gridW;
         grid.h = gridH;
@@ -68,6 +70,7 @@ struct GridLoader : RawLoader
         for (uint32_t y = 0; y < surface.h; y += plan.stepY) {
             auto bottom = std::min(y + plan.stepY, surface.h);
             for (uint32_t x = 0; x < surface.w; x += plan.stepX, ++tile) {
+                if (((tile - grid.tiles) & 255) == 0 && cancelled && cancelled->load(std::memory_order_relaxed)) return false;
                 auto right = std::min(x + plan.stepX, surface.w);
                 tile->owner = {int32_t(x0 + x), int32_t(y0 + y), int32_t(x0 + right), int32_t(y0 + bottom)};
                 auto left = x ? x - 1 : x;
@@ -535,6 +538,10 @@ Paint* LottieImageManager::acquire(LottieImage* image, LottieLayer* node, const 
 {
     if (!impl->active || !image) return nullptr;
     auto layer = node->ix;
+    if (Impl::isCancelled(impl)) {
+        impl->record(image, layer, 0, 0, nullptr, 0, ImageIssue::Cancelled);
+        return nullptr;
+    }
     auto cropSafe = isolated && node->effects.empty();
     auto& asset = image->asset;
     if (!asset.data || !asset.size) {
@@ -794,9 +801,11 @@ Paint* LottieImageManager::acquire(LottieImage* image, LottieLayer* node, const 
 
     auto loader = new GridLoader;
     loader->open(staged, stageW, stageW, stageH, ColorSpace::ABGR8888, Ownership::Transfer);
-    if (!loader->init(plan, actualW, actualH, ax0, ay0)) {
+    auto cancelled = impl->comp ? impl->comp->cancelled : nullptr;
+    if (!loader->init(plan, actualW, actualH, ax0, ay0, cancelled) || Impl::isCancelled(impl)) {
+        auto issue = Impl::isCancelled(impl) ? ImageIssue::Cancelled : ImageIssue::BudgetExceeded;
         delete loader;
-        impl->record(image, layer, wantedW, wantedH, nullptr, decoderPeak, ImageIssue::BudgetExceeded);
+        impl->record(image, layer, wantedW, wantedH, nullptr, decoderPeak, issue);
         return nullptr;
     }
     auto root = tvg::Picture::gen();
