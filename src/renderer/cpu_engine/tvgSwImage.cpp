@@ -131,6 +131,11 @@ bool imagePrepare(SwImage& image, const Matrix& transform, const RenderRegion& c
         } else {
             image.method = SwImage::Method::Scaled;
             image.scale = scaling(transform);
+            auto subpixel = [](float n) { return std::abs(n - nearbyintf(n)) > 0.0001f; };
+            image.fractional = image.filter == FilterMethod::Bilinear &&
+                               (subpixel(transform.e13) || subpixel(transform.e23) ||
+                                subpixel(transform.e11 * (image.grid ? image.grid->w : image.w)) ||
+                                subpixel(transform.e22 * (image.grid ? image.grid->h : image.h)));
         }
     } else {
         image.method = SwImage::Method::Texmap;

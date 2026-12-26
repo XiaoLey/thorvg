@@ -100,6 +100,7 @@ struct GlPrograms
 
     void init();
     void release();
+    GlProgram* grid();
     GlProgram* mask(MaskMethod method) const;
     GlProgram* blend(BlendMethod method, GlBlendSource source);
     GlProgram* operator[](Type type) const { return mPrograms[type]; }

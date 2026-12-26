@@ -174,7 +174,7 @@ void GlPrograms::init()
     gradient(STR_RADIAL_GRADIENT_BLOCK, STR_RADIAL_GRADIENT_FUNCTIONS);
     gradient(STR_CONIC_GRADIENT_BLOCK, STR_CONIC_GRADIENT_FUNCTIONS);
     mPrograms.push(new GlProgram(IMAGE_VERT_SHADER, IMAGE_FRAG_SHADER));
-    mPrograms.push(new GlProgram(IMAGE_VERT_SHADER, GRID_FRAG_SHADER));
+    mPrograms.push(nullptr);  // lazy grid shader
 
     // Mask programs follow MaskMethod, starting at Alpha.
     const char* masks[] = {
@@ -206,6 +206,12 @@ void GlPrograms::release()
     for (auto p : mPrograms)
         delete (p);
     mPrograms.clear();
+}
+
+GlProgram* GlPrograms::grid()
+{
+    if (!mPrograms[Grid]) mPrograms[Grid] = new GlProgram(IMAGE_VERT_SHADER, GRID_FRAG_SHADER);
+    return mPrograms[Grid];
 }
 
 GlProgram* GlPrograms::mask(MaskMethod method) const

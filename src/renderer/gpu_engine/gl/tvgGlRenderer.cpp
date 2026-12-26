@@ -995,6 +995,13 @@ bool GlRenderer::renderImage(void* data)
 
     auto nativeBlend = _nativeBlend(mBlendMethod);
     auto grid = image->surface->grid;
+    // An integer, one-to-one texture needs neither footprint integration
+    // nor a tile selector. Keep the normal image batching fast path.
+    if (grid && grid->count == 1 && grid->w == image->surface->w && grid->h == image->surface->h) {
+        const auto& m = image->geometry.matrix;
+        if (m.e11 == 1 && m.e22 == 1 && !m.e12 && !m.e21 &&
+            std::trunc(m.e13) == m.e13 && std::trunc(m.e23) == m.e23) grid = nullptr;
+    }
     if (!grid && currentPass()->fbo == &mRootTarget && nativeBlend && image->clips.empty() && image->geometry.viewport == vp) {
         auto viewRegion = viewportRegion(vp, bbox);
         mSolidBatch.draw(*this, *image, drawDepth, viewRegion, viewRegion);
@@ -1019,7 +1026,7 @@ bool GlRenderer::renderImage(void* data)
             id = image->tiles[i].id;
         }
 
-        auto program = mPrograms[grid ? GlPrograms::Grid : GlPrograms::Image];
+        auto program = grid ? mPrograms.grid() : mPrograms[GlPrograms::Image];
         auto task = new GlRenderTask(program, nativeBlend ? mBlendMethod : BlendMethod::Normal);
         task->setDrawDepth(drawDepth);
         if (grid) {

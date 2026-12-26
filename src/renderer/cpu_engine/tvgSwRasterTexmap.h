@@ -121,7 +121,7 @@ static void _rasterBlendingPolygonImageSegment(TexmapCtx& ctx, int yStart, int y
             x = x1;
 
             //Draw horizontal line
-            while (x++ < x2) {
+            for (; x < x2; ++x, ++buf, u += _dudx, v += _dvdx) {
                 uu = (int) u;
                 vv = (int) v;
 
@@ -159,11 +159,6 @@ static void _rasterBlendingPolygonImageSegment(TexmapCtx& ctx, int yStart, int y
                 }
 
                 *buf = INTERPOLATE(ctx.surface->blender(ctx.surface, UNPREMULTIPLY(px) | 0xff000000, *buf), *buf, MULTIPLY(ctx.opacity, A(px)));
-                ++buf;
-
-                //Step UV horizontally
-                u += _dudx;
-                v += _dvdx;
             }
         }
 
@@ -221,11 +216,14 @@ static void _rasterPolygonImageSegment32(TexmapCtx& ctx, int yStart, int yEnd, b
             if (matting) cmp = &ctx.surface->compositor->image.buf8[(y * ctx.surface->compositor->image.stride + x1) * csize];
 
             //Draw horizontal line
-            while (x++ < x2) {
+            for (; x < x2; ++x, ++buf, u += _dudx, v += _dvdx) {
                 uu = (int) u;
                 vv = (int) v;
 
-                if ((uint32_t)uu >= ctx.image.w || (uint32_t)vv >= ctx.image.h) continue;
+                if ((uint32_t)uu >= ctx.image.w || (uint32_t)vv >= ctx.image.h) {
+                    if (matting) cmp += csize;
+                    continue;
+                }
 
                 ar = _modf(u);
                 ab = _modf(v);
@@ -268,11 +266,6 @@ static void _rasterPolygonImageSegment32(TexmapCtx& ctx, int yStart, int yEnd, b
                 }
 
                 *buf = src + ALPHA_BLEND(*buf, IA(src));
-                ++buf;
-
-                //Step UV horizontally
-                u += _dudx;
-                v += _dvdx;
             }
         }
 
@@ -319,17 +312,13 @@ static void _rasterPolygonImageSegment8(TexmapCtx& ctx, int yStart, int yEnd, TV
             buf = dbuf + ((y * ctx.surface->stride) + x1);
             x = x1;
             // draw horizontal line
-            while (x++ < x2) {
+            for (; x < x2; ++x, ++buf, u += _dudx, v += _dvdx) {
                 auto uu = (int) u;
                 auto vv = (int) v;
                 if ((uint32_t)uu >= ctx.image.w || (uint32_t)vv >= ctx.image.h) continue;
 
                 px = A(*(sbuf + (vv * ctx.image.stride) + uu));
                 *buf = MULTIPLY(px, ctx.opacity);
-                ++buf;
-                //Step UV horizontally
-                u += _dudx;
-                v += _dvdx;
             }
         }
         //Step along both edges

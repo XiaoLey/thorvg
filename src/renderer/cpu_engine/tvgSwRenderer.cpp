@@ -223,9 +223,10 @@ struct SwImageTask : SwTask
             if (!imagePrepare(image, transform, clipBox, curBox, renderer->mpool, tid)) goto err;
             if (image.method == SwImage::Method::Scaled) scaler.prepare(transform, curBox);
             valid = true;
-            auto affine = image.grid && image.method == SwImage::Method::Texmap;
-            if (affine || clips.count > 0) {
-                if (!imageGenRle(image, curBox, renderer->mpool, tid, affine)) goto err;
+            auto edgeAA = (image.grid && image.method == SwImage::Method::Texmap) ||
+                          (image.method == SwImage::Method::Scaled && image.fractional);
+            if (edgeAA || clips.count > 0) {
+                if (!imageGenRle(image, curBox, renderer->mpool, tid, edgeAA)) goto err;
                 if (image.rle) {
                     for (auto& p : clips) {
                         auto clipper = static_cast<SwTask*>(p);

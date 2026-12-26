@@ -291,6 +291,7 @@ struct SwImage
     uint8_t      channelSize;
     FilterMethod filter;
     Method method = Method::Direct;
+    bool fractional = false;
     bool alphaIgnored = false;  // If true, the alpha channel can be ignored.
 };
 
@@ -328,6 +329,12 @@ struct SwImageScaler
     bool coord(int32_t pos, float scale, float offset, uint32_t origin, uint32_t size, float& coord) const
     {
         auto center = (pos + 0.5f) * scale + offset - float(origin);
+        if (image.fractional) {
+            // RLE supplies fractional edge coverage, sample the nearest edge
+            // texel even if the center itself is just outside the image.
+            coord = tvg::clamp(center - 0.5f, 0.0f, float(size - 1));
+            return true;
+        }
         if (!(center >= 0.0f && center < float(size))) return false;
         coord = image.filter == FilterMethod::Bilinear ? std::max(0.0f, center - 0.5f) : center;
         return true;
