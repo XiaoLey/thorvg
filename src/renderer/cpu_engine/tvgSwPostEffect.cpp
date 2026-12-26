@@ -973,9 +973,9 @@ static inline uint32_t _hueSaturationPixel(uint32_t pixel, bool abgr, SwJoin joi
     if (params->colorize) {
         h = params->colorizeHue / 360.0f;
         h -= floorf(h);
-        s = std::clamp(params->colorizeSaturation / 100.0f, 0.0f, 1.0f);
+        s = tvg::clamp(params->colorizeSaturation / 100.0f, 0.0f, 1.0f);
         auto k = (params->colorizeLightness > 0.0f) ? (1.0f - l) : l;
-        l = std::clamp(l + params->colorizeLightness / 100.0f * k, 0.0f, 1.0f);
+        l = tvg::clamp(l + params->colorizeLightness / 100.0f * k, 0.0f, 1.0f);
     } else {
         h += params->hue / 360.0f;
         h -= floorf(h);
@@ -983,14 +983,14 @@ static inline uint32_t _hueSaturationPixel(uint32_t pixel, bool abgr, SwJoin joi
         auto s2 = (sat >= 0.0f) ? s + (1.0f - s) * sat * std::min(s, 1.0f) : s * (1.0f + sat);
         auto light = params->lightness / 100.0f;
         auto l2 = (light >= 0.0f) ? l + (1.0f - l) * light : l * (1.0f + light);
-        s = std::clamp(s2, 0.0f, 1.0f);
-        l = std::clamp(l2, 0.0f, 1.0f);
+        s = tvg::clamp(s2, 0.0f, 1.0f);
+        l = tvg::clamp(l2, 0.0f, 1.0f);
     }
 
     _hslToRgb(h, s, l, r, g, b);
-    r = std::clamp(r, 0.0f, 1.0f);
-    g = std::clamp(g, 0.0f, 1.0f);
-    b = std::clamp(b, 0.0f, 1.0f);
+    r = tvg::clamp(r, 0.0f, 1.0f);
+    g = tvg::clamp(g, 0.0f, 1.0f);
+    b = tvg::clamp(b, 0.0f, 1.0f);
 
     auto R = uint8_t(std::min(255.0f, r * float(a) + 0.5f));
     auto G = uint8_t(std::min(255.0f, g * float(a) + 0.5f));
