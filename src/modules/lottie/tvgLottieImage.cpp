@@ -94,6 +94,16 @@ double largestSingular(const tvg::Matrix& m)
     return std::sqrt(std::max(0.0, (a + c + root) * 0.5));
 }
 
+// The transform is stored in floats. Snap only an integer whose exact
+// ratio rounds back to the same float (e.g. 110/200 at 55%).
+uint32_t gridSize(uint32_t size, double density)
+{
+    auto value = size * density;
+    auto lower = std::floor(value);
+    if (lower >= 1 && density == double(float(lower / size))) return uint32_t(lower);
+    return std::max(1u, uint32_t(std::ceil(value)));
+}
+
 void hashBytes(LottieImage* image)
 {
     if (image->assetHashed) return;
@@ -257,6 +267,7 @@ struct LottieImageManager::Impl
         uint32_t srcW = 0, srcH = 0;
         uint32_t gridW = 0, gridH = 0;       // sampling density for the complete atlas
         uint32_t coverX0 = 0, coverY0 = 0, coverX1 = 0, coverY1 = 0; // union actually decoded
+        uint32_t ownerX0, ownerY0, ownerX1, ownerY1;
         uint32_t columns = 0, rows = 0;
         uint64_t bytes = 0;
         uint64_t lastUse = 0;
@@ -363,8 +374,7 @@ struct LottieImageManager::Impl
     }
 
     Resource* find(uint64_t hash1, uint64_t hash2, uint32_t compressed, float logicalW, float logicalH,
-                   uint32_t needW, uint32_t needH, double sourceX0, double sourceY0, double sourceX1, double sourceY1,
-                   uint32_t srcW, uint32_t srcH)
+                   uint32_t needW, uint32_t needH, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
     {
         // Reuse incurs no additional charge. Pinned resources still count
         // after a policy reduction, including those held by another layer.
@@ -374,16 +384,11 @@ struct LottieImageManager::Impl
             if (resource->bytes > policy.imageBudget) continue;
             if (resource->hash1 != hash1 || resource->hash2 != hash2 || resource->compressedSize != compressed ||
                 resource->logicalW != logicalW || resource->logicalH != logicalH) continue;
-            if (resource->gridW < needW || resource->gridH < needH) continue;
-            // Convert the decoded coverage back to source pixel coordinates and
-            // prove containment of the requested visible source region.
-            const auto tolerance = 0.002;
-            auto covX0 = double(resource->coverX0) * srcW / resource->gridW;
-            auto covY0 = double(resource->coverY0) * srcH / resource->gridH;
-            auto covX1 = double(resource->coverX1) * srcW / resource->gridW;
-            auto covY1 = double(resource->coverY1) * srcH / resource->gridH;
-            if (covX0 > sourceX0 + tolerance || covY0 > sourceY0 + tolerance ||
-                covX1 < sourceX1 - tolerance || covY1 < sourceY1 - tolerance) continue;
+            // Extra texels belong to the filter, not to the drawable region.
+            // A different grid also changes the area filter, even at higher density.
+            if (resource->gridW != needW || resource->gridH != needH) continue;
+            if (resource->ownerX0 > x0 || resource->ownerY0 > y0 ||
+                resource->ownerX1 < x1 || resource->ownerY1 < y1) continue;
             if (!best || resource->bytes < best->bytes) best = resource;
         }
         return best;
@@ -526,10 +531,8 @@ Paint* LottieImageManager::acquire(LottieImage* image, int32_t layer, const Matr
     }
     if (density <= 1e-9) return nullptr; // collapsed: zero-area coverage
     const auto wanted = std::min(1.0, density);
-    uint32_t wantedW = static_cast<uint32_t>(std::min<double>(srcW, std::ceil(double(srcW) * wanted)));
-    uint32_t wantedH = static_cast<uint32_t>(std::min<double>(srcH, std::ceil(double(srcH) * wanted)));
-    if (!wantedW) wantedW = 1;
-    if (!wantedH) wantedH = 1;
+    auto wantedW = gridSize(srcW, wanted);
+    auto wantedH = gridSize(srcH, wanted);
 
     // Physical support versus the policy crop. Conservative crops are enabled
     // only for layers the builder proved free of spatial effects/mattes.
@@ -578,12 +581,8 @@ Paint* LottieImageManager::acquire(LottieImage* image, int32_t layer, const Matr
 
     impl->prune();
     hashBytes(image);
-    const double requiredX0 = double(rx0) * srcW / wantedW;
-    const double requiredY0 = double(ry0) * srcH / wantedH;
-    const double requiredX1 = double(rx1) * srcW / wantedW;
-    const double requiredY1 = double(ry1) * srcH / wantedH;
     if (auto hit = impl->find(image->assetHash1, image->assetHash2, asset.size, logicalW, logicalH,
-                              wantedW, wantedH, requiredX0, requiredY0, requiredX1, requiredY1, srcW, srcH)) {
+                              wantedW, wantedH, rx0, ry0, rx1, ry1)) {
         hit->lastUse = ++impl->clock;
         impl->record(image, layer, wantedW, wantedH, hit, 0, ImageIssue::CacheHit);
         return hit->paint;
@@ -641,6 +640,15 @@ Paint* LottieImageManager::acquire(LottieImage* image, int32_t layer, const Matr
             return nullptr;
         }
         degraded = actualW < wantedW || actualH < wantedH;
+    }
+
+    if (degraded) {
+        if (auto hit = impl->find(image->assetHash1, image->assetHash2, asset.size, logicalW, logicalH,
+                                  actualW, actualH, ax0, ay0, ax1, ay1)) {
+            hit->lastUse = ++impl->clock;
+            impl->record(image, layer, wantedW, wantedH, hit, 0, ImageIssue::Degraded);
+            return hit->paint;
+        }
     }
 
     // The output buffers are now known to fit. Release only unreferenced LRU
@@ -790,6 +798,8 @@ Paint* LottieImageManager::acquire(LottieImage* image, int32_t layer, const Matr
     resource->logicalW = logicalW; resource->logicalH = logicalH;
     resource->srcW = srcW; resource->srcH = srcH;
     resource->gridW = actualW; resource->gridH = actualH;
+    resource->ownerX0 = ax0; resource->ownerY0 = ay0;
+    resource->ownerX1 = ax1; resource->ownerY1 = ay1;
     resource->coverX0 = actualW; resource->coverY0 = actualH;
     resource->coverX1 = resource->coverY1 = 0;
     for (auto& tile : plan) {
