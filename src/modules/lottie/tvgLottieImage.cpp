@@ -111,6 +111,43 @@ uint32_t gridSize(uint32_t size, double density)
     return std::max(1u, uint32_t(std::ceil(value)));
 }
 
+// Bound only static kernels here. Never evaluate a property twice to
+// estimate the bounds of a dynamic or cross-composition effect.
+bool effectSupport(LottieLayer* layer, double scale, double& extent)
+{
+    extent = 1.0;  // rasterization and kernel rounding
+    for (auto fx : layer->effects) {
+        if (!fx->enable) continue;
+        LottieFloat* blur = nullptr;
+        if (fx->type == LottieEffect::GaussianBlur) {
+            blur = &static_cast<LottieFxGaussianBlur*>(fx)->blurness;
+        } else if (fx->type == LottieEffect::DropShadow) {
+            auto shadow = static_cast<LottieFxDropShadow*>(fx);
+            if (shadow->distance.frames || shadow->distance.exp) return false;
+            extent += std::ceil(std::abs(shadow->distance.value) * scale);
+            blur = &shadow->blurness;
+        } else if (fx->type == LottieEffect::Custom) {
+            auto effect = static_cast<LottieFxCustom*>(fx);
+            if (effect->kind() != LottieFxCustom::Kind::BoxBlur) return false;
+            auto radius = effect->propertyAtIndex(1);
+            auto iterations = effect->propertyAtIndex(2);
+            if (!radius || !iterations || !radius->property || !iterations->property ||
+                radius->property->type != LottieProperty::Type::Float ||
+                iterations->property->type != LottieProperty::Type::Float) return false;
+            auto r = static_cast<LottieFloat*>(radius->property);
+            auto n = static_cast<LottieFloat*>(iterations->property);
+            if (r->frames || r->exp || n->frames || n->exp) return false;
+            extent += std::ceil(std::abs(r->value) * scale) * std::ceil(tvg::clamp(n->value, 1.0f, 50.0f));
+            continue;
+        } else return false;
+        if (blur->frames || blur->exp) return false;
+        // SW uses at most three box passes. GL extends by two sigmas.
+        auto sigma = 0.3 * std::abs(blur->value) * scale;
+        extent += 3 * (std::ceil(sigma) + 1);
+    }
+    return std::isfinite(extent);
+}
+
 void hashBytes(LottieImage* image)
 {
     if (image->assetHashed) return;
@@ -458,9 +495,11 @@ void LottieImageManager::beginFrame(LottieComposition* comp, float frame)
 }
 
 
-Paint* LottieImageManager::acquire(LottieImage* image, int32_t layer, const Matrix& layerToRoot, bool cropSafe)
+Paint* LottieImageManager::acquire(LottieImage* image, LottieLayer* node, const Matrix& layerToRoot, bool isolated)
 {
     if (!impl->active || !image) return nullptr;
+    auto layer = node->ix;
+    auto cropSafe = isolated && node->effects.empty();
     auto& asset = image->asset;
     if (!asset.data || !asset.size) {
         impl->record(image, layer, 0, 0, nullptr, 0, asset.path && !asset.mimeType ? ImageIssue::Unsupported : ImageIssue::Corrupt);
@@ -559,7 +598,12 @@ Paint* LottieImageManager::acquire(LottieImage* image, int32_t layer, const Matr
     auto ix1 = std::min(bx1, vx1), iy1 = std::min(by1, vy1);
     // Effects can contribute even if their input lies entirely outside the
     // target. Only reject an empty intersection for a proven local layer.
-    if (cropSafe && (ix0 >= ix1 || iy0 >= iy1)) return nullptr;
+    if (isolated && (ix0 >= ix1 || iy0 >= iy1)) {
+        if (cropSafe) return nullptr;
+        double extent;
+        if (tvg::identity(static_cast<const Matrix*>(&impl->policy.transform)) && effectSupport(node, largestSingular(layerToPhysical), extent) &&
+            (bx1 + extent <= vx0 || by1 + extent <= vy0 || bx0 - extent >= vx1 || by0 - extent >= vy1)) return nullptr;
+    }
 
     uint32_t rx0 = 0, ry0 = 0, rx1 = wantedW, ry1 = wantedH;
     if (cropSafe) {

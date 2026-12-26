@@ -997,7 +997,7 @@ void LottieBuilder::updateImage(LottieLayer* layer, float frameNo)
 
     auto image = static_cast<LottieImage*>(layer->children.first());
     if (images && images->enabled()) {
-        auto safe = !cropBlocked && layer->effects.empty() && layer->masks.empty() &&
+        auto safe = !cropBlocked && layer->masks.empty() &&
                     layer->matteType == MaskMethod::None && !layer->matteSrc &&
                     layer->blendMethod == BlendMethod::Normal;
         // A parent layer can carry spatial effects or masks independently of
@@ -1006,7 +1006,7 @@ void LottieBuilder::updateImage(LottieLayer* layer, float frameNo)
             if (!parent->effects.empty() || !parent->masks.empty() || parent->matteType != MaskMethod::None ||
                 parent->blendMethod != BlendMethod::Normal) safe = false;
         }
-        auto paint = images->acquire(image, layer->ix, outerTransform * layer->cache.matrix, safe);
+        auto paint = images->acquire(image, layer, outerTransform * layer->cache.matrix, safe);
         if (paint) layer->scene->add(paint->refCnt() == 1 ? paint : paint->duplicate());
         return;
     }

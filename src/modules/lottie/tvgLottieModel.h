@@ -270,9 +270,8 @@ struct LottieFxCustom : LottieEffect
             TVGLOG("LOTTIE", "Box Blur: missing iterations or blur dimensions");
             return Status::Unsupported;
         }
-        auto count = lroundf(iterations);
+        auto count = lroundf(tvg::clamp(iterations, 0.0f, 50.0f));
         if (count <= 0) return Status::NoOp;
-        if (count > 50) count = 50;
         if (out) {
             out->radius = radius;
             out->iterations = int(count);
