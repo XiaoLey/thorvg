@@ -74,3 +74,21 @@ lottie_expression_tests = executable('tvgLottieExpressionTests',
     dependencies : test_dep)
 
 test('Lottie Expression Tests', lottie_expression_tests)
+
+if cpu_engine and png_loader and lottie_loader and get_option('threads')
+    image_args = test_compiler_flags
+    image_deps = []
+    if gl_engine and host_machine.system() == 'windows'
+        image_args += ['-DTVG_TEST_WGL']
+        image_deps += [cc.find_library('opengl32'), cc.find_library('gdi32'), cc.find_library('user32')]
+    endif
+    image_tests = executable('tvgLottieImageTests',
+        'src/testLottieImages.cpp',
+        include_directories : headers,
+        link_with : thorvg_lib,
+        cpp_args : image_args,
+        dependencies : image_deps)
+    foreach workers : ['0', '1', '2']
+        test('Lottie Images ' + workers, image_tests, args : workers, timeout : 90)
+    endforeach
+endif
