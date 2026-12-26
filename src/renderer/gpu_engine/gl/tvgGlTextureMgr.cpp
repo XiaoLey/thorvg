@@ -200,7 +200,7 @@ GLuint TextureMgr::release(const RenderSurface* surface, FilterMethod filter, GL
     return texId;
 }
 
-void TextureMgr::clear()
+void TextureMgr::clear(bool current)
 {
     Array<GLuint> textures;
     textures.reserve(textures.count + surfaces.count * 2);
@@ -211,25 +211,24 @@ void TextureMgr::clear()
     }
     surfaces.free();
     prepRequests.clear();
-    delete prepProgram;
-    prepProgram = nullptr;
-    if (prepStagingFbo) {
+    GlProgram::dispose(prepProgram, current);
+    if (current && prepStagingFbo) {
         GL_CHECK(glDeleteFramebuffers(1, &prepStagingFbo));
     }
-    if (prepTargetFbo) {
+    if (current && prepTargetFbo) {
         GL_CHECK(glDeleteFramebuffers(1, &prepTargetFbo));
     }
-    if (prepStagingTex) {
+    if (current && prepStagingTex) {
         GL_CHECK(glDeleteTextures(1, &prepStagingTex));
     }
-    if (prepVao) {
+    if (current && prepVao) {
         GL_CHECK(glDeleteVertexArrays(1, &prepVao));
     }
     prepStagingFbo = prepTargetFbo = prepStagingTex = prepVao = 0;
     prepStagingWidth = prepStagingHeight = 0;
     prepFlagsLoc = -1;
     if (++stamp == 0) stamp = 1;  // avoid zero stamp, which is used to indicate stale cache.
-    if (!textures.empty()) {
+    if (current && !textures.empty()) {
         GL_CHECK(glDeleteTextures(textures.count, textures.data));
     }
 }

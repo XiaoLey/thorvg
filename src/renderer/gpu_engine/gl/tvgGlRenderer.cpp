@@ -168,10 +168,20 @@ GlRenderer::GlRenderer() : mEffect(GlEffect(&mGpuBuffer))
 
 GlRenderer::~GlRenderer()
 {
-    if (mContext) currentContext();
+    const auto current = mContext && currentContext();
+    if (!current) {
+        // The owner may have destroyed the context while a frame was in
+        // flight. Never send its names to another context during teardown.
+        mDisposed.textures.clear();
+        mRootTarget.abandon();
+        for (auto pool : mComposePool) pool->abandon();
+        for (auto pool : mBlendPool) pool->abandon();
+        mEffect.release(false);
+        mGpuBuffer.abandon();
+    }
     flush();
-    textures.clear();
-    mPrograms.release();
+    textures.clear(current);
+    mPrograms.release(current);
 
     _rendererMtx.lock();
     --_rendererCnt;
@@ -793,7 +803,7 @@ bool GlRenderer::sync()
     //nothing to be done.
     if (mRenderPassStack.empty()) return true;
 
-    currentContext();
+    if (!currentContext()) return false;
 
     // Keep this baseline limited to state ThorVG explicitly establishes.
     // Applications sharing the context must reset any other OpenGL state that
@@ -866,7 +876,7 @@ bool GlRenderer::preRender()
 {
     if (mRootTarget.invalid()) return false;
 
-    currentContext();
+    if (!currentContext()) return false;
     if (!textures.flushPreprocess(mStateCache, mTargetFboId)) return false;
     mRenderPassStack.push(new GlRenderPass(&mRootTarget));
 
@@ -1206,8 +1216,7 @@ bool GlRenderer::preUpdate()
 {
     if (mRootTarget.invalid()) return false;
 
-    currentContext();
-    return true;
+    return currentContext();
 }
 
 

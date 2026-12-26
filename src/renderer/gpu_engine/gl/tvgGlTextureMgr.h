@@ -34,7 +34,7 @@ struct TextureMgr
 {
     GLuint retain(GlStateCache& state, const RenderSurface* surface, FilterMethod filter);
     GLuint release(const RenderSurface* surface, FilterMethod filter, GLuint texId);
-    void clear();
+    void clear(bool current = true);
     void upload(GlStateCache& state, GLuint texId, const RenderSurface* surface, FilterMethod filter, bool initialize = false);
     bool flushPreprocess(GlStateCache& state, GLint restoreFbo);
 

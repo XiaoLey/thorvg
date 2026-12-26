@@ -101,7 +101,15 @@ GlProgram::GlProgram(const char* vertSrc, const char* fragSrc, const char* vertP
 
 GlProgram::~GlProgram()
 {
-    glDeleteProgram(mProgramObj);
+    if (mProgramObj) glDeleteProgram(mProgramObj);
+}
+
+void GlProgram::dispose(GlProgram*& program, bool current)
+{
+    if (!program) return;
+    if (!current) program->mProgramObj = 0;
+    delete program;
+    program = nullptr;
 }
 
 int32_t GlProgram::getUniformLocation(GlShaderUniform uniform)
@@ -185,12 +193,9 @@ GlProgram* GlPrograms::operator[](Type type)
     return program;
 }
 
-void GlPrograms::release()
+void GlPrograms::release(bool current)
 {
-    for (auto& program : mPrograms) {
-        delete program;
-        program = nullptr;
-    }
+    for (auto& program : mPrograms) GlProgram::dispose(program, current);
 }
 
 GlProgram* GlPrograms::mask(MaskMethod method)

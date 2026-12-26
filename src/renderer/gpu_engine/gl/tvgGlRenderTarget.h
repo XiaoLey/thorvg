@@ -33,6 +33,7 @@ struct GlRenderTarget
 
     void init(GlStateCache& state, uint32_t width, uint32_t height, GLint resolveId);
     void reset();
+    void abandon() { fbo = 0; }
     bool invalid() const { return fbo == 0; }
 
     RenderRegion viewport{};
@@ -50,6 +51,7 @@ struct GlRenderTargetPool
 {
     GlRenderTargetPool(uint32_t maxWidth, uint32_t maxHeight, GlStateCache& state);
     ~GlRenderTargetPool();
+    void abandon() { for (auto target : pool) target->abandon(); }
 
     GlRenderTarget* getRenderTarget(const RenderRegion& vp, GLuint resolveId = 0);
 

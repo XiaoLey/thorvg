@@ -42,6 +42,7 @@ struct GlStageBuffer
     void init();
     void release();
     ~GlStageBuffer() { release(); }
+    void abandon() { mVao = 0; }
 
     uint32_t push(void* data, uint32_t size, bool alignGpuOffset = false);
     uint32_t pushAux(void* data, uint32_t size) { return push(mAuxBuffer, data, size); }

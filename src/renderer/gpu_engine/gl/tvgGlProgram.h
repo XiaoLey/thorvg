@@ -54,6 +54,7 @@ struct GlProgram
 {
     GlProgram(const char* vertSrc, const char* fragSrc, const char* vertPrefix = "");
     ~GlProgram();
+    static void dispose(GlProgram*& program, bool current);
 
     int32_t getUniformLocation(GlShaderUniform uniform);
     int32_t getUniformBlockIndex(GlShaderUniformBlock block);
@@ -98,7 +99,7 @@ struct GlPrograms
         Blend
     };
 
-    void release();
+    void release(bool current = true);
     GlProgram* mask(MaskMethod method);
     GlProgram* blend(BlendMethod method, GlBlendSource source);
     GlProgram* operator[](Type type);

@@ -550,18 +550,16 @@ GlEffect::GlEffect(GlStageBuffer* buffer) : gpuBuffer(buffer)
 }
 
 
-void GlEffect::release()
+void GlEffect::release(bool current)
 {
-    delete(pBlurV);
-    delete(pBlurH);
-    delete(pDropShadow);
-    delete (pMotionBlur);
-    delete(pFill);
-    delete(pTint);
-    delete(pTritone);
-    delete(pBoxBlurH);
-    delete(pBoxBlurV);
-    delete(pHueSaturation);
-    pBlurV = pBlurH = pDropShadow = pMotionBlur = nullptr;
-    pFill = pTint = pTritone = pBoxBlurH = pBoxBlurV = pHueSaturation = nullptr;
+    GlProgram::dispose(pBlurV, current);
+    GlProgram::dispose(pBlurH, current);
+    GlProgram::dispose(pDropShadow, current);
+    GlProgram::dispose(pMotionBlur, current);
+    GlProgram::dispose(pFill, current);
+    GlProgram::dispose(pTint, current);
+    GlProgram::dispose(pTritone, current);
+    GlProgram::dispose(pBoxBlurH, current);
+    GlProgram::dispose(pBoxBlurV, current);
+    GlProgram::dispose(pHueSaturation, current);
 }
