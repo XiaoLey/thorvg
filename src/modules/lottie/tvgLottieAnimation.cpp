@@ -197,6 +197,8 @@ Result LottieAnimation::imagePolicy(const ImagePolicy& value) noexcept
         if (!loader) return Result::InsufficientCondition;
         auto result = loader->imagePolicy(value);
         if (result != Result::Success) return result;
+        // Even a paused animation must enter PictureImpl::load() on the next update.
+        picture->impl.mark(RenderUpdateFlag::Children);
     } else {
         // Validate before load too; an invalid update leaves the previous
         // snapshot untouched and is reported synchronously.

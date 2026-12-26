@@ -341,8 +341,8 @@ struct LottieImageManager::Impl
 
     void evictFor(uint64_t incoming, uint64_t limit)
     {
-        if (totalResident + incoming <= limit) return;
-        while (totalResident + incoming > limit) {
+        if (incoming > limit) return;
+        while (totalResident > limit - incoming) {
             Resource* victim = nullptr;
             for (auto resource : resources) {
                 if (!isEvictable(resource)) continue;
@@ -359,28 +359,19 @@ struct LottieImageManager::Impl
 
     void prune()
     {
-        auto limit = std::min(policy.totalBudget, policy.deviceBudget);
-        while (totalResident > limit) {
-            Resource* victim = nullptr;
-            for (auto resource : resources) {
-                if (!isEvictable(resource)) continue;
-                if (!victim || resource->lastUse < victim->lastUse) victim = resource;
-            }
-            if (!victim) break;
-            auto itr = std::find(resources.begin(), resources.end(), victim);
-            if (itr != resources.end()) resources.erase(itr);
-            totalResident -= victim->bytes;
-            if (victim->paint) victim->paint->unref();
-            delete victim;
-        }
+        evictFor(0, std::min(policy.totalBudget, policy.deviceBudget));
     }
 
     Resource* find(uint64_t hash1, uint64_t hash2, uint32_t compressed, float logicalW, float logicalH,
                    uint32_t needW, uint32_t needH, double sourceX0, double sourceY0, double sourceX1, double sourceY1,
                    uint32_t srcW, uint32_t srcH)
     {
+        // Reuse incurs no additional charge. Pinned resources still count
+        // after a policy reduction, including those held by another layer.
+        if (totalResident > std::min(policy.totalBudget, policy.deviceBudget)) return nullptr;
         Resource* best = nullptr;
         for (auto resource : resources) {
+            if (resource->bytes > policy.imageBudget) continue;
             if (resource->hash1 != hash1 || resource->hash2 != hash2 || resource->compressedSize != compressed ||
                 resource->logicalW != logicalW || resource->logicalH != logicalH) continue;
             if (resource->gridW < needW || resource->gridH < needH) continue;
@@ -585,6 +576,7 @@ Paint* LottieImageManager::acquire(LottieImage* image, int32_t layer, const Matr
         if (rx0 >= rx1 || ry0 >= ry1) return nullptr;
     }
 
+    impl->prune();
     hashBytes(image);
     const double requiredX0 = double(rx0) * srcW / wantedW;
     const double requiredY0 = double(ry0) * srcH / wantedH;
@@ -617,7 +609,7 @@ Paint* LottieImageManager::acquire(LottieImage* image, int32_t layer, const Matr
     if (bytes > allowed) {
         if (impl->policy.quality == tvg::LottieAnimation::ImageQuality::Exact) {
             impl->record(image, layer, wantedW, wantedH, nullptr, 0,
-                         bytes > perImage ? ImageIssue::BudgetExceeded : ImageIssue::BudgetExceeded);
+                         ImageIssue::BudgetExceeded);
             return nullptr;
         }
         // Preview lowers the sampling density only as far as the budgets
@@ -654,7 +646,7 @@ Paint* LottieImageManager::acquire(LottieImage* image, int32_t layer, const Matr
     // The output buffers are now known to fit. Release only unreferenced LRU
     // entries before the decoder allocates its first output tile.
     impl->evictFor(bytes, totalLimit);
-    if (impl->totalResident + bytes > totalLimit) {
+    if (impl->totalResident > totalLimit - bytes) {
         impl->record(image, layer, wantedW, wantedH, nullptr, 0, ImageIssue::BudgetExceeded);
         return nullptr;
     }
