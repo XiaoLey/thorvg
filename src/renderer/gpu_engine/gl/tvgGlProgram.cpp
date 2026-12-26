@@ -156,25 +156,48 @@ void GlProgram::setSampler(GlShaderUniform uniform, int32_t textureUnit)
     binding = textureUnit;
 }
 
-void GlPrograms::init()
+GlProgram* GlPrograms::operator[](Type type)
 {
-    if (!mPrograms.empty()) return;
-    mPrograms.reserve(ProgramCount);
+    auto& program = mPrograms[type];
+    if (program) return program;
 
-    auto gradient = [&](const char* block, const char* functions) {
+    // Most canvases use only a few of the built-in programs. Link each
+    // in its owning context on first use, exactly like custom blends.
+    auto gradient = [](const char* block, const char* functions) {
         char frag[GRADIENT_LENGTH];
         snprintf(frag, sizeof(frag), "%s%s%s%s%s",
                  STR_GRADIENT_FRAG_COMMON_VARIABLES, block,
                  STR_GRADIENT_FRAG_COMMON_FUNCTIONS, functions, STR_GRADIENT_MAIN);
-        mPrograms.push(new GlProgram(STR_GRADIENT_VERT_BODY, frag, block));
+        return new GlProgram(STR_GRADIENT_VERT_BODY, frag, block);
     };
 
-    mPrograms.push(new GlProgram(COLOR_VERT_SHADER, COLOR_FRAG_SHADER));
-    gradient(STR_LINEAR_GRADIENT_BLOCK, STR_LINEAR_GRADIENT_FUNCTIONS);
-    gradient(STR_RADIAL_GRADIENT_BLOCK, STR_RADIAL_GRADIENT_FUNCTIONS);
-    gradient(STR_CONIC_GRADIENT_BLOCK, STR_CONIC_GRADIENT_FUNCTIONS);
-    mPrograms.push(new GlProgram(IMAGE_VERT_SHADER, IMAGE_FRAG_SHADER));
-    mPrograms.push(nullptr);  // lazy grid shader
+    switch (type) {
+        case Color: program = new GlProgram(COLOR_VERT_SHADER, COLOR_FRAG_SHADER); break;
+        case LinearGradient: program = gradient(STR_LINEAR_GRADIENT_BLOCK, STR_LINEAR_GRADIENT_FUNCTIONS); break;
+        case RadialGradient: program = gradient(STR_RADIAL_GRADIENT_BLOCK, STR_RADIAL_GRADIENT_FUNCTIONS); break;
+        case ConicGradient: program = gradient(STR_CONIC_GRADIENT_BLOCK, STR_CONIC_GRADIENT_FUNCTIONS); break;
+        case Image: program = new GlProgram(IMAGE_VERT_SHADER, IMAGE_FRAG_SHADER); break;
+        case Grid: program = new GlProgram(IMAGE_VERT_SHADER, GRID_FRAG_SHADER); break;
+        case Stencil: program = new GlProgram(STENCIL_VERT_SHADER, STENCIL_FRAG_SHADER); break;
+        case Blit: program = new GlProgram(BLIT_VERT_SHADER, BLIT_FRAG_SHADER); break;
+        default: break;
+    }
+    return program;
+}
+
+void GlPrograms::release()
+{
+    for (auto& program : mPrograms) {
+        delete program;
+        program = nullptr;
+    }
+}
+
+GlProgram* GlPrograms::mask(MaskMethod method)
+{
+    if (method == MaskMethod::None || method > MaskMethod::Darken) return nullptr;
+    auto& program = mPrograms[Mask + uint32_t(method) - 1];
+    if (program) return program;
 
     // Mask programs follow MaskMethod, starting at Alpha.
     const char* masks[] = {
@@ -190,34 +213,8 @@ void GlPrograms::init()
         MASK_DARKEN_FRAG_SHADER,
     };
     static_assert(sizeof(masks) / sizeof(masks[0]) == uint32_t(MaskMethod::Darken), "Missing mask shader");
-    for (auto frag : masks)
-        mPrograms.push(new GlProgram(MASK_VERT_SHADER, frag));
-
-    mPrograms.push(new GlProgram(STENCIL_VERT_SHADER, STENCIL_FRAG_SHADER));
-    mPrograms.push(new GlProgram(BLIT_VERT_SHADER, BLIT_FRAG_SHADER));
-
-    // Reserve custom blend programs for each source.
-    while (mPrograms.count < ProgramCount)
-        mPrograms.push(nullptr);
-}
-
-void GlPrograms::release()
-{
-    for (auto p : mPrograms)
-        delete (p);
-    mPrograms.clear();
-}
-
-GlProgram* GlPrograms::grid()
-{
-    if (!mPrograms[Grid]) mPrograms[Grid] = new GlProgram(IMAGE_VERT_SHADER, GRID_FRAG_SHADER);
-    return mPrograms[Grid];
-}
-
-GlProgram* GlPrograms::mask(MaskMethod method) const
-{
-    if (method == MaskMethod::None || method > MaskMethod::Darken) return nullptr;
-    return mPrograms[Mask + uint32_t(method) - 1];
+    program = new GlProgram(MASK_VERT_SHADER, masks[uint32_t(method) - 1]);
+    return program;
 }
 
 GlProgram* GlPrograms::blend(BlendMethod method, GlBlendSource source)

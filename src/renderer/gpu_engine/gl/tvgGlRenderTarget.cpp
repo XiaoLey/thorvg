@@ -82,7 +82,9 @@ void GlRenderTarget::reset()
 {
     if (fbo == 0) return;
 
-    state->bindFramebuffer(GL_FRAMEBUFFER, 0);
+    // Deleting a bound FBO already unbinds it. Avoid binding the window
+    // framebuffer (and touching its swap chain) when retiring offscreen work.
+    state->invalidate();
     GL_CHECK(glDeleteFramebuffers(1, &fbo));
     GL_CHECK(glDeleteRenderbuffers(1, &colorBuffer));
     GL_CHECK(glDeleteRenderbuffers(1, &depthStencilBuffer));

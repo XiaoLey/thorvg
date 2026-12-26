@@ -98,18 +98,16 @@ struct GlPrograms
         Blend
     };
 
-    void init();
     void release();
-    GlProgram* grid();
-    GlProgram* mask(MaskMethod method) const;
+    GlProgram* mask(MaskMethod method);
     GlProgram* blend(BlendMethod method, GlBlendSource source);
-    GlProgram* operator[](Type type) const { return mPrograms[type]; }
+    GlProgram* operator[](Type type);
 
 private:
     // Normal, Screen, Exclusion and Add use native blending.
     static constexpr uint32_t BlendShaderCount = uint32_t(BlendMethod::Add) - 3;
     static constexpr uint32_t ProgramCount = Blend + BlendShaderCount * uint32_t(GlBlendSource::Count);
-    Array<GlProgram*> mPrograms;
+    GlProgram* mPrograms[ProgramCount] = {};
 };
 
 #endif /* _TVG_GL_PROGRAM_H_ */

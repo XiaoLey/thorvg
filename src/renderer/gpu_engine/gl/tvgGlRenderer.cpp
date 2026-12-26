@@ -868,7 +868,6 @@ bool GlRenderer::preRender()
 
     currentContext();
     if (!textures.flushPreprocess(mStateCache, mTargetFboId)) return false;
-    mPrograms.init();
     mRenderPassStack.push(new GlRenderPass(&mRootTarget));
 
     return true;
@@ -1026,7 +1025,7 @@ bool GlRenderer::renderImage(void* data)
             id = image->tiles[i].id;
         }
 
-        auto program = grid ? mPrograms.grid() : mPrograms[GlPrograms::Image];
+        auto program = mPrograms[grid ? GlPrograms::Grid : GlPrograms::Image];
         auto task = new GlRenderTask(program, nativeBlend ? mBlendMethod : BlendMethod::Normal);
         task->setDrawDepth(drawDepth);
         if (grid) {
