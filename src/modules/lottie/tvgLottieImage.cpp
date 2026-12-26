@@ -6,14 +6,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <limits>
 #include <new>
 #include <vector>
 
 #include "tvgMath.h"
 #include "tvgPicture.h"
-#include "tvgScene.h"
-#include "tvgShape.h"
 #include "tvgLottieImage.h"
 #include "tvgLottieModel.h"
 #include "tvgRawLoader.h"
@@ -150,23 +147,24 @@ uint32_t* decodeJpegRegion(const char* data, uint32_t size, uint32_t srcW, uint3
         error = ResultCode::Unsupported;
         return nullptr;
     }
+    // Preflight the coefficients before begin_decoding() can allocate them.
+    // The baseline reserve covers decoder tables, MCU rows and block slack.
+    auto overhead = (uint64_t(1) << 20) + uint64_t(srcW) * 64 + jpgdCoefficientBytes(decoder);
+    size_t taps = 0;
+    for (unsigned jj = 0; jj < rw; ++jj) {
+        auto j = uint64_t(rx) + jj;
+        taps += size_t(((j + 1) * srcW + gridW - 1) / gridW - j * srcW / gridW);
+    }
+    temporaryPeak = overhead + uint64_t(srcW) * 4 + (uint64_t(rw) + 1) * sizeof(size_t) +
+                    taps * sizeof(float) + uint64_t(rw) * 12 * sizeof(float);
+    if (temporaryPeak > budget || temporaryPeak > SIZE_MAX) {
+        jpgdDelete(decoder);
+        error = ResultCode::Budget;
+        return nullptr;
+    }
     if (jpgdBeginDecoding(decoder) != 0) {
         jpgdDelete(decoder);
         error = ResultCode::Corrupt;
-        return nullptr;
-    }
-
-    // The decoder's MCU buffers are internal; reserve a conservative fixed
-    // share plus a per-sample allowance before adding our own row workspace.
-    auto overhead = (uint64_t(1) << 20) + uint64_t(srcW) * 64;
-    auto needed = overhead + uint64_t(srcW) * 4 + (uint64_t(rw) + 1) * sizeof(size_t) +
-                  uint64_t(srcW) * 2 * sizeof(float) + uint64_t(rw) * 20 * sizeof(float);
-    // Tap weights are bounded by source pixels in the requested slice plus two
-    // per output column; reserve exactly enough before counting them.
-    if (needed > budget) {
-        jpgdDelete(decoder);
-        error = ResultCode::Budget;
-        temporaryPeak = overhead;
         return nullptr;
     }
 
@@ -175,16 +173,7 @@ uint32_t* decodeJpegRegion(const char* data, uint32_t size, uint32_t srcW, uint3
     auto offsets = static_cast<size_t*>(tvg::malloc((uint64_t(rw) + 1) * sizeof(size_t)));
     auto horizontal = static_cast<float*>(tvg::malloc(uint64_t(rw) * 4 * sizeof(float)));
     auto accumulator = static_cast<float*>(tvg::malloc(uint64_t(rw) * 8 * sizeof(float)));
-    size_t taps = 0;
-    float* weights = nullptr;
-    for (unsigned jj = 0; jj < rw; ++jj) {
-        auto j = uint64_t(rx) + jj;
-        auto first = j * srcW / gridW;
-        auto end = ((j + 1) * srcW + gridW - 1) / gridW;
-        taps += static_cast<size_t>(end - first);
-    }
-    if (out && row && offsets && horizontal && accumulator && taps <= SIZE_MAX / sizeof(float))
-        weights = static_cast<float*>(tvg::malloc(taps * sizeof(float)));
+    auto weights = tvg::malloc<float>(taps * sizeof(float));
     if (!out || !row || !offsets || !horizontal || !accumulator || !weights) {
         tvg::free(out); tvg::free(row); tvg::free(offsets); tvg::free(horizontal); tvg::free(accumulator); tvg::free(weights);
         jpgdDelete(decoder);
@@ -192,15 +181,6 @@ uint32_t* decodeJpegRegion(const char* data, uint32_t size, uint32_t srcW, uint3
         return nullptr;
     }
     std::memset(accumulator, 0, uint64_t(rw) * 8 * sizeof(float));
-    temporaryPeak = overhead + uint64_t(srcW) * 4 + (uint64_t(rw) + 1) * sizeof(size_t) +
-                    taps * sizeof(float) + uint64_t(rw) * 20 * sizeof(float);
-    if (temporaryPeak > budget) {
-        tvg::free(out); tvg::free(row); tvg::free(offsets); tvg::free(horizontal); tvg::free(accumulator); tvg::free(weights);
-        jpgdDelete(decoder);
-        error = ResultCode::Budget;
-        return nullptr;
-    }
-
     size_t tap = 0;
     for (unsigned jj = 0; jj < rw; ++jj) {
         auto j = uint64_t(rx) + jj;
@@ -353,10 +333,10 @@ struct LottieImageManager::Impl
 
     static ImageIssue mapFailure(unsigned error)
     {
-        if (error == LodePNGScaleResult::Cancelled) return ImageIssue::Cancelled;
-        if (error == LodePNGScaleResult::Budget || error == 83) return ImageIssue::BudgetExceeded;
-        if (error == LodePNGScaleResult::TooLarge) return ImageIssue::BudgetExceeded;
-        if (error == LodePNGScaleResult::Unsupported) return ImageIssue::Unsupported;
+        // Shared row decoder errors. Lottie can be built without either codec.
+        if (error == 0x80000002u) return ImageIssue::Cancelled;
+        if (error == 0x80000004u || error == 83 || error == 0x80000001u) return ImageIssue::BudgetExceeded;
+        if (error == 0x80000003u) return ImageIssue::Unsupported;
         return ImageIssue::Corrupt;
     }
 
@@ -483,7 +463,7 @@ Paint* LottieImageManager::acquire(LottieImage* image, int32_t layer, const Matr
     if (!impl->active || !image) return nullptr;
     auto& asset = image->asset;
     if (!asset.data || !asset.size) {
-        impl->record(image, layer, 0, 0, nullptr, 0, ImageIssue::Unsupported);
+        impl->record(image, layer, 0, 0, nullptr, 0, asset.path && !asset.mimeType ? ImageIssue::Unsupported : ImageIssue::Corrupt);
         return nullptr;
     }
     // The layer hierarchy maps to the root canvas first, then the root maps
@@ -497,6 +477,12 @@ Paint* LottieImageManager::acquire(LottieImage* image, int32_t layer, const Matr
     auto dataBytes = reinterpret_cast<const unsigned char*>(asset.data);
     bool jpeg = asset.size >= 3 && dataBytes[0] == 0xff && dataBytes[1] == 0xd8 && dataBytes[2] == 0xff;
     bool png = !jpeg && asset.size >= 33 && !std::memcmp(dataBytes, signature, sizeof(signature));
+    auto declaresPng = asset.mimeType && !strcasecmp(asset.mimeType, "png");
+    auto declaresJpeg = asset.mimeType && (!strcasecmp(asset.mimeType, "jpeg") || !strcasecmp(asset.mimeType, "jpg"));
+    if (declaresPng != png || declaresJpeg != jpeg || (jpeg && asset.size > INT32_MAX)) {
+        impl->record(image, layer, 0, 0, nullptr, 0, ImageIssue::Corrupt);
+        return nullptr;
+    }
     uint32_t srcW = 0, srcH = 0;
     if (png) {
         srcW = (uint32_t(dataBytes[16]) << 24) | (uint32_t(dataBytes[17]) << 16) | (uint32_t(dataBytes[18]) << 8) | dataBytes[19];
@@ -507,15 +493,23 @@ Paint* LottieImageManager::acquire(LottieImage* image, int32_t layer, const Matr
         }
     } else if (jpeg) {
 #ifdef THORVG_JPG_LOADER_SUPPORT
-        int w = 0, h = 0;
-        auto decoder = jpgdHeader(asset.data, static_cast<int>(asset.size), &w, &h);
-        if (!decoder || w <= 0 || h <= 0) {
+        if (!image->assetHashed) {
+            // jpgd synthesizes an EOI at end of stream. Reject a truncated
+            // attachment before doing so can silently yield a partial frame.
+            auto end = asset.size;
+            while (end > 2 && !(dataBytes[end - 2] == 0xff && dataBytes[end - 1] == 0xd9)) --end;
+            int w = 0, h = 0;
+            auto decoder = end > 2 ? jpgdHeader(asset.data, int(asset.size), &w, &h) : nullptr;
             jpgdDelete(decoder);
-            impl->record(image, layer, 0, 0, nullptr, 0, ImageIssue::Corrupt);
-            return nullptr;
+            if (w <= 0 || h <= 0) {
+                impl->record(image, layer, 0, 0, nullptr, 0, ImageIssue::Corrupt);
+                return nullptr;
+            }
+            image->jpegWidth = uint32_t(w);
+            image->jpegHeight = uint32_t(h);
         }
-        jpgdDelete(decoder);
-        srcW = uint32_t(w); srcH = uint32_t(h);
+        srcW = image->jpegWidth;
+        srcH = image->jpegHeight;
 #else
         impl->record(image, layer, 0, 0, nullptr, 0, ImageIssue::Unsupported);
         return nullptr;
@@ -712,8 +706,8 @@ Paint* LottieImageManager::acquire(LottieImage* image, int32_t layer, const Matr
 #endif
     }
     if (decodeError || !staged || Impl::isCancelled(impl)) {
-        tvg::free(staged);
         auto issue = decodeError ? Impl::mapFailure(decodeError) : (staged ? ImageIssue::Cancelled : ImageIssue::BudgetExceeded);
+        tvg::free(staged);
         impl->record(image, layer, wantedW, wantedH, nullptr, decoderPeak, issue);
         return nullptr;
     }

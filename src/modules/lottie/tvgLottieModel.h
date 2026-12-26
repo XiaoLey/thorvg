@@ -1267,6 +1267,7 @@ struct LottieImage : LottieObject
     LottieAsset asset;
     uint64_t assetHash1 = 0;
     uint64_t assetHash2 = 0;
+    uint32_t jpegWidth = 0, jpegHeight = 0;
     bool assetHashed = false;
     bool valid = false;
     bool playing = false;

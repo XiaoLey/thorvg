@@ -176,6 +176,7 @@ struct ucvector
     unsigned char* data;
     size_t size; /*used size*/
     size_t allocsize; /*allocated size*/
+    size_t limit = SIZE_MAX;
 };
 
 
@@ -183,7 +184,8 @@ struct ucvector
 static unsigned ucvector_resize(ucvector* p, size_t size)
 {
     if (size > p->allocsize) {
-        size_t newsize = size + (p->allocsize >> 1u);
+        if (size > p->limit) return 0;
+        size_t newsize = size + std::min(p->limit - size, p->allocsize >> 1u);
         auto data = tvg::realloc(p->data, newsize);
         if(data) {
             p->allocsize = newsize;
@@ -1099,6 +1101,7 @@ static unsigned zlib_decompress(unsigned char** out, size_t* outsize, size_t exp
     } else {
         unsigned error;
         ucvector v = ucvector_init(*out, *outsize);
+        v.limit = settings->limit;
         if (expected_size) {
             /*reserve the memory to avoid intermediate reallocations*/
             ucvector_resize(&v, *outsize + expected_size);
@@ -1107,6 +1110,7 @@ static unsigned zlib_decompress(unsigned char** out, size_t* outsize, size_t exp
         error = lodepng_zlib_decompressv(&v, in, insize, settings);
         *out = v.data;
         *outsize = v.size;
+        if (settings->allocated) *settings->allocated = v.allocsize;
         return error;
     }
 }
@@ -1114,6 +1118,8 @@ static unsigned zlib_decompress(unsigned char** out, size_t* outsize, size_t exp
 
 static void lodepng_decompress_settings_init(LodePNGDecompressSettings* settings)
 {
+    settings->limit = SIZE_MAX;
+    settings->allocated = nullptr;
     settings->ignore_adler32 = 0;
     settings->ignore_nlen = 0;
     settings->custom_zlib = 0;
@@ -1129,9 +1135,8 @@ static void lodepng_decompress_settings_init(LodePNGDecompressSettings* settings
 /* ////////////////////////////////////////////////////////////////////////// */
 
 
-#if 0 //thorvg don't use crc
 /* CRC polynomial: 0xedb88320 */
-static unsigned lodepng_crc32_table[256] = {
+static const unsigned lodepng_crc32_table[256] = {
             0u, 1996959894u, 3993919788u, 2567524794u,  124634137u, 1886057615u, 3915621685u, 2657392035u,
     249268274u, 2044508324u, 3772115230u, 2547177864u,  162941995u, 2125561021u, 3887607047u, 2428444049u,
     498536548u, 1789927666u, 4089016648u, 2227061214u,  450548861u, 1843258603u, 4107580753u, 2211677639u,
@@ -1178,7 +1183,7 @@ static unsigned lodepng_crc32(const unsigned char* data, size_t length)
     }
     return r ^ 0xffffffffu;
 }
-#endif
+
 
 /* ////////////////////////////////////////////////////////////////////////// */
 /* / Reading and writing PNG color channel bits                             / */
@@ -1276,7 +1281,6 @@ static const unsigned char* lodepng_chunk_data_const(const unsigned char* chunk)
     return &chunk[8];
 }
 
-#if 0 //thorvg don't use crc
 /* returns 0 if the crc is correct, 1 if it's incorrect (0 for OK as usual!) */
 static unsigned lodepng_chunk_check_crc(const unsigned char* chunk)
 {
@@ -1287,7 +1291,7 @@ static unsigned lodepng_chunk_check_crc(const unsigned char* chunk)
     if (CRC != checksum) return 1;
     else return 0;
 }
-#endif
+
 
 static const unsigned char* lodepng_chunk_next_const(const unsigned char* chunk, const unsigned char* end)
 {
@@ -2150,10 +2154,10 @@ struct LodePNGAreaSink : LodePNGStreamInflator::Sink
         }
         // Reserve the complete row workspace before touching any budgeted buffer.
         const auto columns = static_cast<size_t>(request.width);
-        const auto needed = (rowBytes + 1) + rowBytes + rowBytes + static_cast<size_t>(width) * 4 +
+        const auto needed = 1ull + uint64_t(rowBytes) * 3 + uint64_t(width) * 4 +
                             (columns + 1) * sizeof(size_t) + weightCount * sizeof(float) +
                             columns * 4 * sizeof(float) + columns * 8 * sizeof(float);
-        if (temporary > request.temporaryBudget || needed > request.temporaryBudget - temporary) {
+        if (needed > SIZE_MAX || temporary > request.temporaryBudget || needed > request.temporaryBudget - temporary) {
             result.error = LodePNGScaleResult::Budget;
             return false;
         }
@@ -2277,6 +2281,16 @@ struct LodePNGAreaSink : LodePNGStreamInflator::Sink
             auto firstK = std::max<uint64_t>(request.y, (static_cast<uint64_t>(row) * request.fullHeight) / height);
             auto endK = std::min<uint64_t>(static_cast<uint64_t>(request.y) + request.height,
                                            (static_cast<uint64_t>(row + 1) * request.fullHeight + height - 1) / height);
+            if (info.color.colortype == LCT_PALETTE && info.color.palettesize < (1u << info.color.bitdepth)) {
+                size_t bit = 0;
+                for (unsigned x = 0; x < width; ++x) {
+                    if (readBitsFromReversedStream(&bit, previous, info.color.bitdepth) >= info.color.palettesize) {
+                        result.error = 46;
+                        failed = true;
+                        return false;
+                    }
+                }
+            }
             if (firstK < endK) {
                 getPixelColorsRGBA8(rgba, width, previous, &info.color);
                 lodepng_color_transform_row(&icc, rgba, rgba, width);
@@ -2307,6 +2321,7 @@ void lodepng_scale_stream(const char* data, size_t size, LodePNGScaleRequest& re
     result.error = 0;
     if (!data || !size || !request.srcWidth || !request.srcHeight || !request.fullWidth || !request.fullHeight ||
         !request.width || !request.height || request.fullWidth > request.srcWidth || request.fullHeight > request.srcHeight ||
+        request.width > request.fullWidth || request.height > request.fullHeight ||
         request.x > request.fullWidth - request.width || request.y > request.fullHeight - request.height) {
         result.error = LodePNGScaleResult::Unsupported;
         return;
@@ -2334,17 +2349,37 @@ void lodepng_scale_stream(const char* data, size_t size, LodePNGScaleRequest& re
 
     // Pass one validates chunk bounds and determines the exact compressed copy.
     size_t idatSize = 0, offset = 33;
-    bool iend = false;
-    while (!iend) {
+    bool iend = false, palette = false, profile = false, transparency = false, endData = false;
+    if (lodepng_chunk_check_crc(input + 8)) failure = 57;
+    while (!iend && !failure) {
         if (offset > size || size - offset < 12) { failure = 30; break; }
         auto length = lodepng_read32bitInt(input + offset);
         if (length > 2147483647u) { failure = 63; break; }
         if (size - offset - 12 < length) { failure = 64; break; }
         auto type = input + offset + 4;
+        if (lodepng_chunk_check_crc(input + offset)) { failure = 57; break; }
+        if (!std::memcmp(type, "acTL", 4)) { failure = LodePNGScaleResult::Unsupported; break; }
         if (!std::memcmp(type, "IDAT", 4)) {
-            if (length > size - idatSize) { failure = 95; break; }
+            if (endData || length > size - idatSize) { failure = 95; break; }
             idatSize += length;
-        } else if (!std::memcmp(type, "IEND", 4)) iend = true;
+        } else {
+            if (idatSize) endData = true;
+            if (!std::memcmp(type, "IEND", 4)) {
+                if (length) failure = 30;
+                iend = true;
+            } else if (!std::memcmp(type, "PLTE", 4)) {
+                const auto& c = state.info_png.color;
+                if (palette || idatSize || !length || length % 3 || length > 768 ||
+                    (c.colortype == LCT_PALETTE && length / 3 > (1u << c.bitdepth))) failure = 38;
+                palette = true;
+            } else if (!std::memcmp(type, "iCCP", 4)) {
+                if (profile || idatSize) failure = 100;
+                profile = true;
+            } else if (!std::memcmp(type, "tRNS", 4)) {
+                if (transparency || idatSize) failure = 42;
+                transparency = true;
+            }
+        }
         offset += static_cast<size_t>(length) + 12;
     }
     if (!failure && !idatSize) failure = 30;
@@ -2374,7 +2409,9 @@ void lodepng_scale_stream(const char* data, size_t size, LodePNGScaleRequest& re
 
     // Pass two collects IDAT and validates the color information that matters
     // to row conversion (palette, transparency and ICC).
-    size_t copied = 0;
+    size_t copied = 0, profileAllocation = 0;
+    state.decoder.zlibsettings.limit = size_t(std::min<uint64_t>(SIZE_MAX, request.temporaryBudget - result.temporaryPeak));
+    state.decoder.zlibsettings.allocated = &profileAllocation;
     offset = 33;
     iend = false;
     while (!iend && !state.error) {
@@ -2411,7 +2448,7 @@ void lodepng_scale_stream(const char* data, size_t size, LodePNGScaleRequest& re
     }
     auto expected = static_cast<uint64_t>(height) * (lineBytes + 1);
     if (state.info_png.iccp_defined) {
-        result.temporaryPeak += state.info_png.iccp_profile_size;
+        result.temporaryPeak += profileAllocation;
         if (request.progress) request.progress(request.context, result.temporaryPeak);
         if (result.temporaryPeak > request.temporaryBudget) {
             result.error = LodePNGScaleResult::Budget;

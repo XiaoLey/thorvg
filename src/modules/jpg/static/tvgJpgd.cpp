@@ -136,6 +136,21 @@ public:
     inline int get_width() const { return m_image_x_size; }
     inline int get_height() const { return m_image_y_size; }
 
+    uint64_t coefficient_bytes() const
+    {
+        if (!m_progressive_flag) return 0;
+        // Mirror init_frame() and init_progressive() for supported subsampling.
+        auto sx = m_comp_h_samp[0], sy = m_comp_v_samp[0];
+        if (sx < 1 || sx > 2 || sy < 1 || sy > 2) return 0;
+        auto cols = (m_image_x_size + 8 * sx - 1) / (8 * sx);
+        auto rows = (m_image_y_size + 8 * sy - 1) / (8 * sy);
+        uint64_t blocks = 0;
+        for (int i = 0; i < m_comps_in_frame; ++i) {
+            blocks += uint64_t(cols) * rows * m_comp_h_samp[i] * m_comp_v_samp[i];
+        }
+        return blocks * (1 + 64) * sizeof(jpgd_block_t);
+    }
+
 private:
     jpeg_decoder(const jpeg_decoder &);
     jpeg_decoder &operator =(const jpeg_decoder &);
@@ -932,7 +947,7 @@ bool jpeg_decoder::read_sof_marker()
     if ((m_image_x_size < 1) || (m_image_x_size > JPGD_MAX_WIDTH)) return stop_decoding(JPGD_BAD_WIDTH);
 
     m_comps_in_frame = get_bits(8);
-    if (m_comps_in_frame > JPGD_MAX_COMPONENTS) return stop_decoding(JPGD_TOO_MANY_COMPONENTS);
+    if (!m_comps_in_frame || m_comps_in_frame > JPGD_MAX_COMPONENTS) return stop_decoding(JPGD_TOO_MANY_COMPONENTS);
 
     if (num_left != (uint32_t)(m_comps_in_frame * 3 + 8)) return stop_decoding(JPGD_BAD_SOF_LENGTH);
 
@@ -941,7 +956,13 @@ bool jpeg_decoder::read_sof_marker()
         m_comp_h_samp[i] = get_bits(4);
         m_comp_v_samp[i] = get_bits(4);
         m_comp_quant[i]  = get_bits(8);
+        if (!m_comp_h_samp[i] || !m_comp_v_samp[i] || m_comp_h_samp[i] > 4 || m_comp_v_samp[i] > 4)
+            return stop_decoding(JPGD_UNSUPPORTED_SAMP_FACTORS);
+        if (m_comp_quant[i] >= JPGD_MAX_QUANT_TABLES) return stop_decoding(JPGD_BAD_DQT_TABLE);
     }
+    // In a non-interleaved grayscale scan one MCU is one block, even
+    // when the encoder stored the RGB subsampling factors in the SOF.
+    if (m_comps_in_frame == 1) m_comp_h_samp[0] = m_comp_v_samp[0] = 1;
     return true;
 }
 
@@ -2420,6 +2441,11 @@ jpeg_decoder* jpgdHeader(const char* filename, int* width, int* height)
 void jpgdDelete(jpeg_decoder* decoder)
 {
     delete(decoder);
+}
+
+uint64_t jpgdCoefficientBytes(const jpeg_decoder* decoder)
+{
+    return decoder->coefficient_bytes();
 }
 
 int jpgdBeginDecoding(jpeg_decoder* decoder)

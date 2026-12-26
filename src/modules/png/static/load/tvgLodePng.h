@@ -71,6 +71,8 @@ enum LodePNGColorType
 struct LodePNGDecompressSettings
 {
     /* Check LodePNGDecoderSettings for more ignorable errors such as ignore_crc */
+    size_t limit;       // bound auxiliary zlib output before expanding an embedded profile
+    size_t* allocated;
     unsigned ignore_adler32; /*if 1, continue and don't give an error message if the Adler32 checksum is corrupted*/
     unsigned ignore_nlen; /*ignore complement of len checksum in uncompressed blocks*/
 
