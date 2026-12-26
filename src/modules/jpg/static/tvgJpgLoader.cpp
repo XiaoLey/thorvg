@@ -96,7 +96,10 @@ bool JpgLoader::read()
 
     if (!decoder || w == 0 || h == 0) return false;
 
-    TaskScheduler::request(this);
+    // A Lottie worker may immediately duplicate this picture and wait for
+    // bitmap(). A nested decode cannot wait behind its own parent task.
+    if (auto tid = TaskScheduler::workerId()) run(tid);
+    else TaskScheduler::request(this);
 
     return true;
 }

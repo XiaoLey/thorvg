@@ -38,6 +38,8 @@ namespace tvg
 
 #ifdef THORVG_THREAD_SUPPORT
 
+static thread_local uint32_t worker = 0;
+
 struct TaskQueue
 {
     thread                   worker;
@@ -153,6 +155,7 @@ struct TaskSchedulerImpl
     {
         Task* task;
 
+        worker = i + 1;
         // thread loop
         while (true) {
             auto success = false;
@@ -226,6 +229,16 @@ void TaskScheduler::term()
 void TaskScheduler::request(Task* task)
 {
     if (_inst) _inst->request(task);
+}
+
+
+uint32_t TaskScheduler::workerId()
+{
+#ifdef THORVG_THREAD_SUPPORT
+    return worker;
+#else
+    return 0;
+#endif
 }
 
 

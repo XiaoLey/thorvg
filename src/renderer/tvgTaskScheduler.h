@@ -107,6 +107,7 @@ private:
 struct TaskScheduler
 {
     static uint32_t threads();
+    static uint32_t workerId();
     static void init(uint32_t threads);
     static void term();
     static void request(Task* task);
