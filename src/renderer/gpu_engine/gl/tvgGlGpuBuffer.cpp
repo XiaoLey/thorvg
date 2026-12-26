@@ -26,43 +26,48 @@
 /* GlGpuBuffer Implementation                                           */
 /************************************************************************/
 
-static GLint _getGpuBufferAlign() 
-{
-    static GLint offset = 0;
-    if (!offset) {
-        GL_CHECK(glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &offset));
-    }
-    return offset;
-}
-
 void GlGpuBuffer::updateBufferData(Target target, uint32_t size, const void* data)
 {
     GL_CHECK(glBufferData(static_cast<uint32_t>(target), size, data, GL_STATIC_DRAW));
 }
 
-GlGpuBuffer::GlGpuBuffer()
+void GlGpuBuffer::init()
 {
     GL_CHECK(glGenBuffers(1, &mGlBufferId));
     assert(mGlBufferId != 0);
 }
 
-GlGpuBuffer::~GlGpuBuffer()
+void GlGpuBuffer::release()
 {
     GL_CHECK(glDeleteBuffers(1, &mGlBufferId));
+    mGlBufferId = 0;
 }
 
 /************************************************************************/
 /* GlStageBuffer Implementation                                         */
 /************************************************************************/
 
-GlStageBuffer::GlStageBuffer()
+void GlStageBuffer::init()
 {
+    if (mVao) return;
+    GL_CHECK(glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &mAlignment));
+    mGpuBuffer.init();
+    mGpuAuxBuffer.init();
+    mGpuIndexBuffer.init();
     GL_CHECK(glGenVertexArrays(1, &mVao));
 }
 
-GlStageBuffer::~GlStageBuffer()
+void GlStageBuffer::release()
 {
+    if (!mVao) return;
     glDeleteVertexArrays(1, &mVao);
+    mVao = 0;
+    mGpuBuffer.release();
+    mGpuAuxBuffer.release();
+    mGpuIndexBuffer.release();
+    mStageBuffer.clear();
+    mAuxBuffer.clear();
+    mIndexBuffer.clear();
 }
 
 uint32_t GlStageBuffer::reserve(Array<uint8_t>& buffer, uint32_t size, void** dst)
@@ -137,7 +142,7 @@ void GlStageBuffer::unbind(GlStateCache& state)
 
 void GlStageBuffer::alignOffset(uint32_t size)
 {
-    uint32_t alignment = _getGpuBufferAlign();
+    uint32_t alignment = std::max(1, mAlignment);
     if (mStageBuffer.count % alignment == 0) return;
 
     uint32_t offset = alignment - mStageBuffer.count % alignment;

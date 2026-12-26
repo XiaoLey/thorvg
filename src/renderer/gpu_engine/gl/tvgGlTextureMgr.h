@@ -64,7 +64,7 @@ struct TextureMgr
     void requestPreprocess(GLuint texId, uint32_t width, uint32_t height, int32_t flags);
 
     tvg::Inlist<SurfaceEntry> surfaces;  // Cached textures keyed by RenderSurface.
-    uint16_t stamp = 1;                  // Non-zero rolling stamp for stale texture ownership checks.
+    uint64_t stamp = 1;                  // Non-zero rolling stamp for stale texture ownership checks.
     GLint prepFlagsLoc = -1;
     GlProgram* prepProgram = nullptr;
     GLuint prepStagingFbo = 0;

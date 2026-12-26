@@ -30,8 +30,8 @@ struct GlGpuBuffer
 {
     enum class Target { ARRAY_BUFFER = GL_ARRAY_BUFFER, ELEMENT_ARRAY_BUFFER = GL_ELEMENT_ARRAY_BUFFER};
 
-    GlGpuBuffer();
-    ~GlGpuBuffer();
+    void init();
+    void release();
     void updateBufferData(Target target, uint32_t size, const void* data);
     uint32_t getBufferId() { return mGlBufferId; }
     uint32_t mGlBufferId = 0;
@@ -39,8 +39,9 @@ struct GlGpuBuffer
 
 struct GlStageBuffer
 {
-    GlStageBuffer();
-    ~GlStageBuffer();
+    void init();
+    void release();
+    ~GlStageBuffer() { release(); }
 
     uint32_t push(void* data, uint32_t size, bool alignGpuOffset = false);
     uint32_t pushAux(void* data, uint32_t size) { return push(mAuxBuffer, data, size); }
@@ -59,6 +60,7 @@ private:
     uint32_t reserve(Array<uint8_t>& buffer, uint32_t size, void** dst);
 
     GLuint mVao = 0;
+    GLint mAlignment = 0;
     GlGpuBuffer mGpuBuffer;
     GlGpuBuffer mGpuAuxBuffer;
     GlGpuBuffer mGpuIndexBuffer;

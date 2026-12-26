@@ -745,12 +745,16 @@ Result GlRenderer::target(void* display, void* surface, void* context, int32_t i
 
     mStateCache.invalidate();
 
-    if (mContext) {
-        currentContext();
-        if (mContext != context) textures.clear();
-    }
-
+    if (mContext && !currentContext()) return Result::InsufficientCondition;
     flush();
+    if (mContext && mContext != context) {
+        // Names and uniform alignment belong to the old GL context. Retire
+        // them while it is current, before binding the replacement.
+        textures.clear();
+        mPrograms.release();
+        mEffect.release();
+        mGpuBuffer.release();
+    }
 
     this->surface.stride = w;
     this->surface.w = w;
@@ -762,7 +766,11 @@ Result GlRenderer::target(void* display, void* surface, void* context, int32_t i
     mContext = context;
     mTargetFboId = static_cast<GLint>(id);
 
-    auto ret = currentContext();
+    if (!currentContext()) {
+        mContext = nullptr;
+        return Result::InsufficientCondition;
+    }
+    mGpuBuffer.init();
     // Cached values belong to the previous context. Numeric object ids can be
     // reused by the new context, so do not carry any binding assumptions over.
     mStateCache.invalidate();
@@ -771,7 +779,7 @@ Result GlRenderer::target(void* display, void* surface, void* context, int32_t i
     mRootTarget.init(mStateCache, this->surface.w, this->surface.h, mTargetFboId);
     mStateCache.invalidate();
 
-    return ret ? Result::Success : Result::InsufficientCondition;
+    return Result::Success;
 }
 
 

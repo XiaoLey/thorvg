@@ -165,7 +165,7 @@ struct GlImage : GlDrawable
     Array<Tile> tiles;
     const RenderSurface* surface = nullptr;
     GLuint texId = 0;
-    uint16_t stamp;  // Tracks TextureMgr::stamp ownership of texId.
+    uint64_t stamp;  // Tracks TextureMgr::stamp ownership of texId.
     FilterMethod filter;
 };
 

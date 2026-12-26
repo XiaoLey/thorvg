@@ -29,7 +29,8 @@
 struct GlEffect
 {
     GlEffect(GlStageBuffer* buffer);
-    ~GlEffect();
+    ~GlEffect() { release(); }
+    void release();
 
     void update(RenderEffect* effect, const Matrix& transform);
     bool region(RenderEffect* effect);
