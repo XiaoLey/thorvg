@@ -159,7 +159,10 @@ static bool _update(LottieTransform* transform, float frameNo, Matrix& matrix, u
         // For angles where tangent explodes, the shape degenerates into an infinitely thin line.
         // This is handled by zeroing out the matrix due to finite numerical precision.
         skewAngle = fmod(skewAngle, 180.0f);
-        if (fabsf(skewAngle - 90.0f) < 0.01f || fabsf(skewAngle + 90.0f) < 0.01f) return false;
+        if (fabsf(skewAngle - 90.0f) < 0.01f || fabsf(skewAngle + 90.0f) < 0.01f) {
+            opacity = 0;
+            return false;
+        }
         _skew(&matrix, skewAngle, transform->skewAxis(frameNo, exps));
     }
 
@@ -986,14 +989,13 @@ void LottieBuilder::updateSolid(LottieLayer* layer)
 
 void LottieBuilder::updateImage(LottieLayer* layer, float frameNo)
 {
-    if (layer->children.empty()) return;
-
-    auto image = static_cast<LottieImage*>(layer->children.first());
-    if (image->type != LottieObject::Type::Image) {
+    if (layer->children.empty() || layer->children.first()->type != LottieObject::Image) {
+        if (images && images->enabled()) images->missing(layer->rid, layer->ix);
         TVGERR("LOTTIE", "Expected image data.");
         return;
     }
 
+    auto image = static_cast<LottieImage*>(layer->children.first());
     if (images && images->enabled()) {
         auto safe = !cropBlocked && layer->effects.empty() && layer->masks.empty() &&
                     layer->matteType == MaskMethod::None && !layer->matteSrc &&
@@ -1465,8 +1467,15 @@ bool LottieBuilder::updateMatte(LottieComposition* comp, float frameNo, LottieLa
 {
     auto target = layer->matteTarget;
     if (!target || target->type == LottieLayer::Null) return true;
+    if (target->building) {
+        comp->report(LottieComposition::Issue::DependencyCycle, layer, -1, -1);
+        return true;
+    }
 
+    auto restoreBlocked = cropBlocked;
+    cropBlocked = true;
     updateLayer(comp, nullptr, target, frameNo);
+    cropBlocked = restoreBlocked;
 
     if (target->scene) {
         layer->scene->mask(target->scene, layer->matteType);
@@ -1734,7 +1743,7 @@ bool LottieBuilder::updateSetMatte(LottieComposition* comp, float frameNo, Lotti
             continue;
         }
         //a Set Matte chain must not recurse back into a layer that is already applying its own matte.
-        if (_containsLayer(setMatteStack, source)) {
+        if (source->building || _containsLayer(setMatteStack, source)) {
             for (uint32_t i = 0; i < setMatteStack.count; ++i) {
                 if (!_containsLayer(setMatteCycle, setMatteStack[i])) setMatteCycle.push(setMatteStack[i]);
             }
@@ -1823,8 +1832,10 @@ void LottieBuilder::updateLayer(LottieComposition* comp, Scene* scene, LottieLay
 
     layer->scene->transform(layer->cache.matrix);
 
-    if (!updateMatte(comp, frameNo, layer)) return;
-    if (!updateSetMatte(comp, frameNo, layer)) return;
+    layer->building = true;
+    auto visible = updateMatte(comp, frameNo, layer) && updateSetMatte(comp, frameNo, layer);
+    layer->building = false;
+    if (!visible) return;
 
     layer->scene->blend(layer->blendMethod);
 
@@ -1986,6 +1997,21 @@ static bool _buildComposition(LottieComposition* comp, LottieRootLayer* parent)
         if (!child->hidden && child->type == LottieLayer::Text) _attachFont(comp, child);
     }
 
+    // Malformed parent links must not recurse forever in transforms,
+    // expression lookups or the image crop-safety walk.
+    for (auto p : parent->children) {
+        auto layer = static_cast<LottieLayer*>(p);
+        auto slow = layer;
+        auto fast = layer;
+        while (fast && fast->parent) {
+            slow = slow->parent;
+            fast = fast->parent->parent;
+            if (slow == fast) {
+                slow->parent = nullptr;
+                break;
+            }
+        }
+    }
     parent->building = false;
     parent->builded = true;
     return true;
@@ -2038,11 +2064,11 @@ bool LottieBuilder::update(LottieComposition* comp, float frameNo)
 
     if (tween.active) comp->clamp(tween.to);
 
-    LottieExpressions::Frame frame(exps, comp, frameNo);
+    LottieExpressions::Frame frame(comp->expressions ? exps : nullptr, comp, frameNo);
     curRev = ++revCnt;
     outerTransform = tvg::identity();
     cropBlocked = false;
-    if (images && images->enabled()) images->beginFrame(comp, frameNo);
+    if (images && images->enabled()) images->beginFrame(comp, comp->requestedFrame);
 
     //update children layers
     ARRAY_REVERSE_FOREACH(child, comp->root->children) {

@@ -3271,10 +3271,8 @@ LottieExpressions::Frame::Frame(LottieExpressions* engine, LottieComposition* co
 {
     this->engine = engine;
     if (!engine) return;
-    if (_currentRuntime) {
-        runtime = _currentRuntime;
-        return;
-    }
+    // A nested frame borrows the current runtime. Only its creator owns cleanup.
+    if (_currentRuntime) return;
     runtime = new LottieEvalRuntime(engine, comp, frameNo);
     _currentRuntime = runtime;
 }

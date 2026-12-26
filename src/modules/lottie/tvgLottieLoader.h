@@ -113,7 +113,6 @@ private:
     Inlist<LottieCustomSlot> slots;  // user custom slot list
     uint32_t curSlot = 0;            // current applied slotcode
 
-    Key key;
     char* dirName = nullptr;  // base resource directory
     bool build = true;        // require building the lottie scene
     bool colorFallback = false; // caller opted in to static RGBA fallback for missing color controllers

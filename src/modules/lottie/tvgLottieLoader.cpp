@@ -43,13 +43,10 @@ bool LottieLoader::prepare()
 {
     LottieParser parser(content, dirName, builder.expressions());
     if (!parser.parse()) return false;
-    {
-        ScopedLock lock(key);
-        comp = parser.comp;
-        comp->staticColorFallback = colorFallback;
-        comp->staticColorUsed = false;
-        comp->cancelled = &cancelled;
-    }
+    comp = parser.comp;
+    comp->staticColorFallback = colorFallback;
+    comp->staticColorUsed = false;
+    comp->cancelled = &cancelled;
     if (parser.slots) {
         auto slotcode = gen(parser.slots, true);
         apply(slotcode, true);
@@ -186,7 +183,8 @@ Result LottieLoader::header()
 
     if (depth != 0) return Result::InvalidArguments;
 
-    if (frameRate < FLOAT_EPSILON) {
+    if (!std::isfinite(frameRate) || !std::isfinite(startFrame) || !std::isfinite(endFrame) ||
+        !std::isfinite(w) || !std::isfinite(h) || w <= 0 || h <= 0 || frameRate < FLOAT_EPSILON) {
         TVGLOG("LOTTIE", "Not a Lottie file? Frame rate is 0!");
         return Result::InvalidArguments;
     }
@@ -203,14 +201,19 @@ Result LottieLoader::open(const char* data, uint32_t size, const LoaderOps& _ops
     auto ops = static_cast<const PictureOps*>(&_ops);
     if (ops->caller != tvg::Type::Picture) return Result::InvalidArguments;
 
-    if (ops->owner == Ownership::Copy) {
-        content = tvg::malloc<char>(size + 1);
-        memcpy((char*)content, data, size);
-        const_cast<char*>(content)[size] = '\0';
-    } else content = data;
-
-    this->size = size;
+    if (!data || !size || size_t(size) == SIZE_MAX) return Result::InvalidArguments;
+    // Parsing is in situ and requires a trailing NUL. A borrowed span may be
+    // read-only, shared with other loaders or end exactly at a page boundary.
     owner = ops->owner;
+    if (owner == Ownership::Copy || owner == Ownership::Borrow) {
+        auto buffer = tvg::malloc<char>(size_t(size) + 1);
+        if (!buffer) return Result::FailedAllocation;
+        memcpy(buffer, data, size);
+        buffer[size] = '\0';
+        content = buffer;
+        owner = Ownership::Copy;
+    } else content = data;
+    this->size = size;
     dirName = ops->rpath ? duplicate(ops->rpath) : duplicate(".");
     builder.resolver = ops->resolver;
     if (ops->policy) {
@@ -285,9 +288,8 @@ Paint* LottieLoader::paint()
 
 bool LottieLoader::apply(uint32_t slotcode, bool byDefault)
 {
+    if ((!byDefault && !ready()) || !comp || comp->slots.empty()) return false;
     if (curSlot == slotcode) return true;
-
-    if (!ready() || comp->slots.empty()) return false;
 
     auto applied = false;
 
@@ -307,15 +309,17 @@ bool LottieLoader::apply(uint32_t slotcode, bool byDefault)
             break;
         }
     }
-    curSlot = slotcode;
-    if (applied) build = true;
+    if (applied) {
+        curSlot = slotcode;
+        build = true;
+    }
     return applied;
 }
 
 
 bool LottieLoader::del(uint32_t slotcode, bool byDefault)
 {
-    if (comp->slots.empty() || slotcode == 0 || !ready()) return false;
+    if (!slotcode || (!byDefault && !ready()) || !comp || comp->slots.empty()) return false;
 
     // Search matching value and remove
     INLIST_SAFE_FOREACH(this->slots, slot) {
@@ -337,7 +341,7 @@ bool LottieLoader::del(uint32_t slotcode, bool byDefault)
 
 uint32_t LottieLoader::gen(const char* slots, bool byDefault)
 {
-    if (!slots || !ready() || comp->slots.empty()) return 0;
+    if (!slots || (!byDefault && !ready()) || !comp || comp->slots.empty()) return 0;
 
     //parsing slot json
     auto temp = byDefault ? slots : duplicate(slots);
@@ -477,12 +481,10 @@ bool LottieLoader::segment(const char* marker, float& begin, float& end)
 
 bool LottieLoader::ready()
 {
-    {
-        ScopedLock lock(key);
-        if (comp) return true;
-    }
+    // The composition pointer is installed before default slots and the
+    // hierarchy have finished building. Only the worker may use it early.
     done();
-    return comp ? true : false;
+    return comp != nullptr;
 }
 
 bool LottieLoader::tweenTo(float to)
@@ -586,12 +588,13 @@ bool LottieLoader::staticColorUsed()
 
 Result LottieLoader::imagePolicy(const tvg::LottieAnimation::ImagePolicy& value)
 {
-    // Freeze active work before replacing the snapshot and its private cache.
-    sync();
+    // Join already submitted work without evaluating a superseded policy.
+    done();
     auto result = images.policy(value);
     if (result != Result::Success) return result;
     if (comp) {
         comp->clear();
+        cancelled.store(false);
         images.prune();
         build = true;
     }

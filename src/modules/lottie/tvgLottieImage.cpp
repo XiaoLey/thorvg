@@ -442,6 +442,13 @@ Result LottieImageManager::policy(const ImagePolicy& value)
 }
 
 
+void LottieImageManager::missing(uint32_t asset, int32_t layer)
+{
+    impl->record(nullptr, layer, 0, 0, nullptr, 0, ImageIssue::Corrupt);
+    impl->reportList.back().asset = asset;
+}
+
+
 void LottieImageManager::prune()
 {
     impl->prune();

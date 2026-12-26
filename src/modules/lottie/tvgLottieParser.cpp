@@ -1407,7 +1407,12 @@ bool LottieParser::parseEffect(LottieEffect* effect, LottieProperty*(LottieParse
     enterArray();
     int idx = 0;
     while (nextArrayValue()) {
-        auto property = custom && state == kEnteringObject ?
+        if (state != kEnteringObject) {
+            ++idx;
+            skip();
+            continue;
+        }
+        auto property = custom ?
             static_cast<LottieFxCustom*>(effect)->property(_objectInt(getPos(), "ty", -1)) : nullptr;
         auto slot = custom ? static_cast<int>(static_cast<LottieFxCustom*>(effect)->props.count) - 1 : idx;
         ++idx;
@@ -1980,7 +1985,10 @@ LottieLayer* LottieParser::parseLayer(LottieRootLayer* precomp)
         else if (KEY_AS("tp")) layer->mix = getInt();
         else if (KEY_AS("masksProperties")) parseMasks(layer);
         else if (KEY_AS("hd")) layer->hidden = getBool();
-        else if (KEY_AS("refId")) layer->rid = djb2Encode(getString());
+        else if (KEY_AS("refId")) {
+            if (state == kHasNumber) layer->rid = _int2str(getInt());
+            else if (auto ref = getString()) layer->rid = djb2Encode(ref);
+        }
         else if (KEY_AS("td")) layer->matteSrc = getInt();      //used for matte layer
         else if (KEY_AS("t")) parseText(layer->children);
         else if (KEY_AS("ef")) parseEffects(layer);
@@ -1989,6 +1997,7 @@ LottieLayer* LottieParser::parseLayer(LottieRootLayer* precomp)
     }
 
     if (shapes && layer->type != LottieLayer::Shape) violated = true;
+    if (!std::isfinite(layer->timeStretch) || !layer->timeStretch) violated = true;
 
     if (layer->transform) layer->transform->container = layer;
     for (uint32_t i = 0; i < layer->children.count; ++i) {
@@ -2116,13 +2125,17 @@ LottieProperty* LottieParser::parse(LottieSlot* slot)
                 if (KEY_AS("p")) obj = parseAsset();
                 else skip();
             }
-            if (!obj) return nullptr;
+            if (!obj || obj->type != LottieObject::Image) {
+                delete obj;
+                return nullptr;
+            }
             prop = new LottieAsset(static_cast<LottieImage*>(obj)->asset);
             delete(obj);
             break;
         }
         default: break;
     }
+    if (!prop) return nullptr;
     prop->sid = slot->sid;
     return prop;
 }
@@ -2139,11 +2152,14 @@ void LottieParser::captureSlots(const char* key)
     auto end = getPos();
     auto depth = 1;
 
-    //get slots string
-    while (depth > 0 && *end != '\0') {
+    // Braces inside strings (especially JS expressions) are data.
+    bool quoted = false;
+    while (depth && *end) {
+        if (quoted && *end == '\\' && end[1]) ++end;
+        else if (*end == '"') quoted = !quoted;
+        else if (!quoted && *end == '}') --depth;
+        else if (!quoted && *end == '{') ++depth;
         ++end;
-        if (*end == '}') --depth;
-        else if (*end == '{') ++depth;
     }
 
     if (depth > 0) {
@@ -2153,10 +2169,10 @@ void LottieParser::captureSlots(const char* key)
     }
 
     //composite '{' + slots + '}'
-    auto len = (end - begin + 2);
+    auto len = size_t(end - begin) + 1;
     slots = tvg::malloc<char>(sizeof(char) * len + 1);
     slots[0] = '{';
-    memcpy(slots + 1, begin, len);
+    memcpy(slots + 1, begin, len - 1);
     slots[len] = '\0';
 
     skip();
@@ -2194,7 +2210,9 @@ bool LottieParser::parse()
         else skip();
     }
 
-    if (violated || !comp->root || Invalid()) {
+    if (violated || !comp->root || Invalid() || !(comp->w > 0) || !(comp->h > 0) ||
+        !std::isfinite(comp->w) || !std::isfinite(comp->h) || !(comp->frameRate >= FLOAT_EPSILON) ||
+        !std::isfinite(comp->frameRate) || !std::isfinite(inPoint) || !std::isfinite(outPoint)) {
         TVGERR("LOTTIE", "Invalid or malformed Lottie asset!");
         delete(comp);
         return false;

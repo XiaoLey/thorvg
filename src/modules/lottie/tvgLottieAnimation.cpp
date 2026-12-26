@@ -140,6 +140,7 @@ Result LottieAnimation::quality(uint8_t value) noexcept
     if (value > 100) return Result::InvalidArguments;
     FETCH_LOADER(Result::InsufficientCondition);
     if (!loader->quality(value)) return Result::InsufficientCondition;
+    PAINT(pImpl->picture)->mark(RenderUpdateFlag::Children);
     return Result::Success;
 }
 
@@ -178,7 +179,9 @@ float LottieAnimation::volume() const noexcept
 Result LottieAnimation::staticColorFallback(bool enable) noexcept
 {
     FETCH_LOADER(Result::InsufficientCondition);
-    return loader->staticColorFallback(enable);
+    auto result = loader->staticColorFallback(enable);
+    if (result == Result::Success) PAINT(pImpl->picture)->mark(RenderUpdateFlag::Children);
+    return result;
 }
 
 
@@ -215,6 +218,7 @@ Result LottieAnimation::imagePolicy(const ImagePolicy& value) noexcept
 uint32_t LottieAnimation::imageReports() const noexcept
 {
     FETCH_LOADER(0);
+    loader->done();
     return loader->imageReports();
 }
 
@@ -222,6 +226,7 @@ uint32_t LottieAnimation::imageReports() const noexcept
 bool LottieAnimation::imageReport(uint32_t index, ImageReport& out) const noexcept
 {
     FETCH_LOADER(false);
+    loader->done();
     return loader->imageReport(index, out);
 }
 
@@ -229,6 +234,7 @@ bool LottieAnimation::imageReport(uint32_t index, ImageReport& out) const noexce
 Result LottieAnimation::imageResult() const noexcept
 {
     FETCH_LOADER(Result::InsufficientCondition);
+    loader->done();
     return loader->imageResult();
 }
 
