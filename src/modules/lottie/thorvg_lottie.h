@@ -72,8 +72,8 @@ struct TVG_API LottieAnimation final : Animation
      *  Exact never substitutes a lower density for a successful result. */
     enum class ImageQuality : uint8_t {Preview, Exact};
 
-    /** Per-request result. Degraded is informational; the remaining non-None
-     *  values are failures and make the frame incomplete. */
+    /** Per-request result. None, CacheHit and Degraded are informational.
+     *  All other values make the frame incomplete. */
     enum class ImageIssue : uint8_t {None, CacheHit, Degraded, Corrupt, BudgetExceeded, Cancelled, DeviceLimit, Unsupported};
 
     /** Optional, instance-local policy for embedded Lottie images.
@@ -85,7 +85,9 @@ struct TVG_API LottieAnimation final : Animation
      *  Budgets are bytes. imageBudget bounds one decoded resource, totalBudget
      *  and deviceBudget bound resident CPU and device texture bytes, and
      *  temporaryBudget bounds one decoder's transient workspace. A zero
-     *  maxTextureSize selects 16384. Disable with a policy whose enabled is false. */
+     *  maxTextureSize selects 16384. Tiling requires at least three texels
+     *  per edge and supports up to 65536 tiles per request. Disable with a
+     *  policy whose enabled is false. */
     struct ImagePolicy
     {
         uint32_t width = 0;
@@ -133,7 +135,7 @@ struct TVG_API LottieAnimation final : Animation
     /** Installs or replaces the per-animation image policy. Parameters are
      *  validated synchronously and invalid input leaves the previous policy
      *  untouched. Calling it after load waits for pending work, keeps private
-     *  density variants reusable (an edge limit change clears them), and
+     *  variants whose grid, coverage and limits remain compatible, and
      *  forces the current frame to be evaluated again even when unchanged.
      *  Static PNG (all standard color types/depths, non-interlaced) and
      *  baseline/progressive JPEG are covered. Other embedded formats and
