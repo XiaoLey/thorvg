@@ -529,7 +529,8 @@ Paint* LottieImageManager::acquire(LottieImage* image, int32_t layer, const Matr
         impl->record(image, layer, 0, 0, nullptr, 0, ImageIssue::Unsupported);
         return nullptr;
     }
-    if (density <= 1e-9) return nullptr; // collapsed: zero-area coverage
+    auto det = double(full.e11) * full.e22 - double(full.e12) * full.e21;
+    if (!density || !det) return nullptr; // zero area
     const auto wanted = std::min(1.0, density);
     auto wantedW = gridSize(srcW, wanted);
     auto wantedH = gridSize(srcH, wanted);
@@ -550,22 +551,22 @@ Paint* LottieImageManager::acquire(LottieImage* image, int32_t layer, const Matr
     double vy1 = visible.yMax ? visible.yMax : double(impl->policy.height);
     auto ix0 = std::max(bx0, vx0), iy0 = std::max(by0, vy0);
     auto ix1 = std::min(bx1, vx1), iy1 = std::min(by1, vy1);
-    if (ix0 >= ix1 || iy0 >= iy1) return nullptr; // fully outside output
+    // Effects can contribute even if their input lies entirely outside the
+    // target. Only reject an empty intersection for a proven local layer.
+    if (cropSafe && (ix0 >= ix1 || iy0 >= iy1)) return nullptr;
 
     uint32_t rx0 = 0, ry0 = 0, rx1 = wantedW, ry1 = wantedH;
     if (cropSafe) {
-        tvg::Matrix inverseMap;
-        if (!tvg::inverse(&full, &inverseMap)) {
-            impl->record(image, layer, wantedW, wantedH, nullptr, 0, ImageIssue::Unsupported);
-            return nullptr;
-        }
-        tvg::Point physical[4] = {{float(ix0), float(iy0)}, {float(ix1), float(iy0)},
-                                  {float(ix1), float(iy1)}, {float(ix0), float(iy1)}};
-        double sx0 = 1e300, sy0 = 1e300, sx1 = -1e300, sy1 = -1e300;
-        for (auto& point : physical) {
-            auto p = point * inverseMap;
-            sx0 = std::min<double>(sx0, p.x); sx1 = std::max<double>(sx1, p.x);
-            sy0 = std::min<double>(sy0, p.y); sy1 = std::max<double>(sy1, p.y);
+        // Invert the affine part in double precision. The float inverse
+        // need not round its homogeneous component to exactly one.
+        double sx0 = srcW, sy0 = srcH, sx1 = 0, sy1 = 0;
+        for (auto x : {ix0 - full.e13, ix1 - full.e13}) {
+            for (auto y : {iy0 - full.e23, iy1 - full.e23}) {
+                auto u = (full.e22 * x - full.e12 * y) / det;
+                auto v = (full.e11 * y - full.e21 * x) / det;
+                sx0 = std::min(sx0, u); sx1 = std::max(sx1, u);
+                sy0 = std::min(sy0, v); sy1 = std::max(sy1, v);
+            }
         }
         sx0 = std::max(0.0, sx0); sy0 = std::max(0.0, sy0);
         sx1 = std::min<double>(srcW, sx1); sy1 = std::min<double>(srcH, sy1);

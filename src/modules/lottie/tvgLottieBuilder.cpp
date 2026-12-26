@@ -1744,7 +1744,11 @@ bool LottieBuilder::updateSetMatte(LottieComposition* comp, float frameNo, Lotti
             continue;
         }
 
+        // A Set Matte source can be reused outside its own projected bounds.
+        auto restoreBlocked = cropBlocked;
+        cropBlocked = true;
         updateLayer(comp, nullptr, source, frameNo);
+        cropBlocked = restoreBlocked;
 
         if (_containsLayer(setMatteCycle, layer)) {
             p->status = LottieEffect::Status::Unsupported;
